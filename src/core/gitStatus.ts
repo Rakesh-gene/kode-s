@@ -187,9 +187,14 @@ function runGit(git: string, cwd: string, args: string[], input?: string): Promi
 /** The repository a folder belongs to, or undefined when it is not in one (or Git is not installed). */
 export async function findRepo(git: string, folder: string): Promise<GitRepo | undefined> {
   try {
-    const r = await runGit(git, folder, ['rev-parse', '--show-toplevel', '--absolute-git-dir']);
-    const [root, gitDir] = r.stdout.split(/\r?\n/);
-    return r.code === 0 && root && gitDir ? { root: path.normalize(root), gitDir: path.normalize(gitDir) } : undefined;
+    const r = await runGit(git, folder, ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--show-prefix']);
+    const [top, gitDir, prefix = ''] = r.stdout.split(/\r?\n/);
+    if (r.code !== 0 || !top || !gitDir) return undefined;
+    // Git prints the real path (symlinks resolved, Windows short names expanded). Walk up from the
+    // folder as it was given instead, so status paths are spelled like the paths the tree shows.
+    const depth = prefix.split('/').filter(Boolean).length;
+    const root = path.resolve(folder, ...Array<string>(depth).fill('..'));
+    return { root, gitDir: path.normalize(gitDir) };
   } catch {
     return undefined;
   }

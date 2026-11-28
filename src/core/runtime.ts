@@ -99,12 +99,12 @@ const inflight = new Map<string, Promise<string>>();
 
 /** The runtime's path, downloading and verifying it first if it is not on disk yet. */
 export async function ensureRuntime(o: EnsureRuntimeOptions): Promise<string> {
-  const ready = await installedRuntime(o);
-  if (ready) return ready;
   const l = locate(o);
+  // Registered before anything is awaited, so the first caller's download (and its progress
+  // callback) is the one every concurrent caller shares.
   let p = inflight.get(l.dir);
   if (!p) {
-    p = download(o, l).finally(() => inflight.delete(l.dir));
+    p = (async () => (await installedRuntime(o)) ?? download(o, l))().finally(() => inflight.delete(l.dir));
     inflight.set(l.dir, p);
   }
   return p;

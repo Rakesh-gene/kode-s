@@ -87,6 +87,21 @@ describe('Git status, as the Explorer shows it', () => {
     expect((await fs.stat(path.join(dir, '.git', 'index'))).mtimeMs).toBe(indexBefore.mtimeMs);
   });
 
+  it.skipIf(!hasGit)('a folder reached through a symlink keeps its own spelling, so its files get their markers', async () => {
+    const real = await tempDir();
+    git(real, 'init', '-q', '.');
+    await write(path.join(real, 'src', 'app.ts'), 'export const a = 1;\n');
+    git(real, 'add', '.');
+    git(real, 'commit', '-qm', 'init');
+    await write(path.join(real, 'src', 'app.ts'), 'export const a = 2;\n');
+    const link = path.join(await tempDir(), 'linked');
+    await fs.symlink(real, link, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const repo = (await findRepo('git', path.join(link, 'src')))!;
+    expect(repo.root).toBe(link);
+    expect([...(await readStatus('git', repo)).keys()]).toEqual([path.join(link, 'src', 'app.ts')]);
+  });
+
   it.skipIf(!hasGit)('reads the committed side of a diff: HEAD content, renames from their old path, nothing for new files', async () => {
     const dir = await tempDir();
     git(dir, 'init', '-q', '.');
