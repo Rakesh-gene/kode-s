@@ -1,0 +1,170 @@
+# Architecture
+
+## Shape
+
+Everything Kode-S itself does runs in the VS Code extension host, written in TypeScript. Agent work and build/test commands run in child processes, so the host never blocks.
+
+```text
+Extension host
+├── UI layer
+│   ├── tree views (Folders, Features, Requests), status bar, notifications
+│   └── webview panels (Folder setup, Feature: Spec / Activity / Result)
+├── Kodespace              folders, aliases, agent profiles (model, effort, instructions)
+├── Coordinator            feature state machine, approval binding, repair loop, budgets
+├── Prompts                builds task prompts and parses spec/diagnosis JSON
+├── Credentials            SecretStorage key, cloud provider settings → runtime environment
+├── AgentAdapter (interface)
+│   └── ClaudeAdapter      @anthropic-ai/claude-agent-sdk query(), canUseTool, hooks
+├── CommandRunner          runs declared commands, streams output, timeouts, process-tree kill
+├── ProofChecker           report parsing, required test IDs, source fingerprints
+├── SetupDiscovery         suggests folder commands from project files (read-only)
+└── Store                  JSON files in the extension's workspace storage
+        │
+        ├── Claude agent runtime   (child process started by the SDK, one per task run)
+        └── build/test commands    (child processes)
+```
+
+The UI layer only reads state and sends user intents. The Coordinator is the only component that changes feature state. This keeps the rules in one place and makes them testable without VS Code.
+
+## Components
+
+**Coordinator.** It owns the feature lifecycle described in [concepts.md](concepts.md):
+
+- runs tasks in order;
+- records each task run (session ID, status, cost, handoff), so Continue resumes rather than restarting;
+- checks the approval hash before each step;
+- runs proof and repair;
+- enforces cost budgets.
+
+It emits typed events (`featureChanged`, `activity`, `requestChanged`) that the UI subscribes to.
+
+**AgentAdapter.** The interface the Coordinator uses. It keeps Claude SDK types out of the rest of the code:
+
+```ts
+interface AgentAdapter {
+  start(run: {
+    folder: string;              // working directory
+    otherFolders: string[];      // the rest of the kodespace: readable, skills loaded, not editable
+    prompt: string;
+    mode: 'read-only' | 'write';
+    allowedCommands: string[][]; // declared commands, pre-approved
+    agent: {                     // the Kode-S agent profile for this run
+      name: string; model: string;
+      effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+      instructions?: string;
+    };
+    maxBudgetUsd: number;
+    timeoutMinutes: number;
+    resumeSessionId?: string;
+  }): AgentRun;
+}
+interface AgentRun {
+  sessionId: Promise<string>;
+  events: AsyncIterable<AgentEvent>;     // text, tool call, tool result, file edit, usage
+  requests: AsyncIterable<AgentRequest>; // permission or questions, awaiting a decision
+  decide(requestId: string, decision: Decision): void;
+  cancel(reason: string): Promise<void>;
+  result: Promise<{ status: 'completed' | 'failed' | 'cancelled' | 'budget';
+                    finalMessage: string; costUsd: number }>;
+}
+```
+
+### ClaudeAdapter
+
+It calls `query({ prompt, options })` from `@anthropic-ai/claude-agent-sdk` once per task run and consumes the returned message stream:
+
+| Concern | How it is set up |
+| --- | --- |
+| Working folder | `cwd` set to the task's folder. The other kodespace folders are passed as `additionalDirectories`, so Claude can read them and their skills, commands and subagents load. Write runs deny edits to them (see Permissions). |
+| Runtime | Anthropic's Claude Code binary for the platform, downloaded on first use (see Packaging), or the user's `kodeS.claudeExecutable`. Either is passed as `pathToClaudeCodeExecutable`. |
+| Credentials | `env: { ...process.env without inherited CLAUDE*/provider variables, ...credentialEnv }`, where `credentialEnv` is `ANTHROPIC_API_KEY` from `SecretStorage`, or the variables for Bedrock (`CLAUDE_CODE_USE_BEDROCK=1`), Vertex (`CLAUDE_CODE_USE_VERTEX=1`) or Foundry (`CLAUDE_CODE_USE_FOUNDRY=1`). The key exists only in that child process's environment. Inherited Claude session variables are removed so the runtime can't borrow another sign-in, and a run stops if the runtime reports a key source other than the API key. |
+| Model and effort | `model` and `effort` from the run's agent profile. The kodespace editor offers the models the runtime reports through `supportedModels()`, and an unknown model blocks the run before it starts. |
+| Instructions | `systemPrompt: { type: 'preset', preset: 'claude_code', append: <Kode-S role and rules> + <agent instructions> }`. The task itself goes in `prompt`. |
+| Folder configuration | `settingSources: ['project', 'local']`. This loads the task folder's `CLAUDE.md`/`CLAUDE.local.md` and rules (with parent directories), its `.claude/settings.json` and `settings.local.json` (permission rules, hooks, environment), and skills, commands and subagents from the task folder and from every `additionalDirectories` folder. `~/.claude` user configuration is not loaded (D2). The full table is in [concepts.md](concepts.md). |
+| Streaming | `includePartialMessages: true` for live text. Assistant, user (tool result) and result messages map to `AgentEvent`s. |
+| Cancel | An `abortController` per run. Stop task aborts it. |
+| Cost | `maxBudgetUsd` per run, and usage/cost from the result message added to the feature total |
+| Resume | `resume: <sessionId>` when continuing an interrupted task |
+
+### Permissions
+
+Kode-S configures the SDK so that only safe or pre-declared actions run without asking, and everything else reaches the user:
+
+| Run | Permission setup |
+| --- | --- |
+| **Planning, diagnosis** (read-only) | `permissionMode: 'default'`. The `tools` list holds read-only file tools, `AskUserQuestion` and the tool Claude uses to invoke skills (M4 confirms its exact name). There are no edits and no shell, so nothing can change. Questions reach the user. |
+| **Implementation, repair fix** (write) | `permissionMode: 'acceptEdits'`: edits inside the task's folder run without asking. `allowedTools` contains a scoped `Bash(...)` rule for each declared command of that folder. Edits to the other kodespace folders are denied with `Edit(//<folder>/**)` rules, because `acceptEdits` would otherwise auto-approve them as added directories. The deny message tells Claude that folder belongs to its own task. Edits outside the kodespace, other shell commands, web access and MCP tools fall through to `canUseTool`, which means the user. |
+| **Always** | `disallowedTools` contains deny rules for Kode-S's storage directory (`Read(//<storage>/**)`, `Edit(//<storage>/**)`). Kode-S sets `permissionMode` explicitly on every run, and never uses `bypassPermissions`, `auto` or `dontAsk`. |
+
+**Folder settings and Kode-S rules together.** A folder's `.claude/settings.json` can add its own allow, ask and deny rules, hooks and environment, and those apply to runs in that folder. That is how a repository pre-approves its own routine commands. Deny rules are checked before allow rules, so a folder's allow rule can't override Kode-S's deny rules for storage and for other folders. A folder's hooks run as the user, just as they would in the user's own Claude sessions there. The Folders tree shows when a folder has `.claude/` configuration, so the user knows it is in effect.
+
+`canUseTool(toolName, input, { signal, suggestions })` turns each call into an `AgentRequest` and waits for the user's decision:
+
+- **Allow once** returns `{ behavior: 'allow', updatedInput: input }`.
+- **Allow for this task** returns the same, and Kode-S remembers the exact tool and input pattern for the rest of the run, so a matching call is answered from that memory. Kode-S never returns `updatedPermissions`, because a `localSettings` suggestion would write `.claude/settings.local.json` into the user's folder.
+- **Deny** returns `{ behavior: 'deny', message }` with the user's optional explanation, which Claude reads and adapts to.
+- **Stop task** denies the call and aborts the run.
+- **Questions** (`toolName === 'AskUserQuestion'`) return `{ behavior: 'allow', updatedInput: { questions, answers } }`, where `answers` maps each question's text to the chosen label or labels, or to the user's own text.
+
+The callback may wait as long as the user needs. Its `signal` cancels the pending request in the UI if the run is aborted. The per-task active-time limit pauses while a request waits.
+
+Shell commands Claude runs itself are not proof: Kode-S re-runs the declared commands after implementation.
+
+### Other components
+
+**CommandRunner.** It runs commands without a shell (`child_process.spawn` with an argument array) in the folder, streams output to the Activity tab and the output channel, and enforces timeouts. On cancel it kills the whole process tree (`taskkill /T` on Windows, a process group elsewhere). It stops only processes it started.
+
+**ProofChecker.** It parses reports (Vitest/Jest JSON, Playwright JSON, JUnit XML, TRX and the minimal format), checks the required IDs, and computes source fingerprints. Integration test and UI automation proofs go through the same checks. The fingerprint is a SHA-256 over file paths and contents, skipping `.git`, dependency and build folders (`node_modules`, `bin`, `obj`, `dist`, `target`, `vendor`, …), hidden tool folders other than source ones such as `.github`, files the folder's `.gitignore` ignores, and declared report paths (files or folders).
+
+**SetupDiscovery.** It reads `package.json`, `*.sln`/`*.csproj`, `pyproject.toml`, `go.mod` and `Cargo.toml` to suggest commands. It never executes project code during discovery. It also estimates how many tokens the folder's `CLAUDE.md` and skills add to every run, for the setup panel.
+
+**Project context** (`src/core/context/`). It builds a compact index of each folder locally, with no model calls, so agents don't spend tokens rediscovering what can be read for free:
+- `projectMap.ts` lists files (`git ls-files` when the folder is a Git repository, otherwise the fingerprint's walk). It reads manifests (`package.json`, `*.csproj`, `*.sln`), ASP.NET endpoints (`[Route]`/`[Http…]`, minimal APIs), React Router routes, public C# types and interface members, and JS/TS exports with their parameters. Only paths and signatures are kept, never file contents. Secret-looking files, files the folder's `.claude` settings deny reading, and dependency and tool folders are left out.
+- `staticTests.ts` reads test IDs from source: xUnit `DisplayName` or `Namespace.Class.Method`, NUnit and MSTest, `describe`/`it` titles (strings and comments are skipped), and a runner's `ids` list.
+- `inventory.ts` holds the exact IDs each proof command reports, from the newest report Kode-S stored (a proof, or **Collect test inventory** in the setup panel).
+- `render.ts` turns a map and inventory into prompt text within a size budget (about 2,000 tokens per folder for planning and 1,200 for a task). It adds sections in priority order (endpoints, UI routes, tests, packages, signatures, files) and names what was left out.
+
+Maps are cached in `context/<alias>.map.json` and keyed by the folder fingerprint, so a map is rebuilt only when the source changes.
+
+**Token usage.** Every run records input, output, cache read and cache write tokens, API calls, tool calls by tool, and tool-result size. They are shown in the chat's cost line and the Result tab.
+
+## Storage
+
+Kode-S uses `context.storageUri`, which is per VS Code workspace and outside the user's folders:
+
+```text
+<storage>/
+  kodespace.yaml                   folders, aliases, agent profiles
+  setup/<alias>.yaml               reviewed folder setups
+  features/<id>/feature.json       status, progress, task runs (session ID, cost, handoff), proofs, repairs
+  features/<id>/spec.json          the spec (user-editable)
+  features/<id>/activity.jsonl     bounded, redacted activity log
+  features/<id>/reports/<sha>.json copies of proof reports
+```
+
+- The API key is kept only in `context.secrets` (VS Code `SecretStorage`).
+- Files are written atomically: write to a temporary file, then rename.
+- On start-up, a feature left *implementing*, *verifying* or *repairing* becomes **blocked** ("interrupted, review and continue"). Nothing restarts silently.
+- Agent session transcripts are kept by the agent runtime under the user's home directory, not in the project folders. Kode-S stores only session IDs.
+
+## Security
+
+- `capabilities.untrustedWorkspaces: { supported: false }`: Kode-S runs commands and an agent, so it needs a trusted workspace.
+- Webviews use a strict Content Security Policy, load no remote content, and talk to the host only through validated `postMessage` messages.
+- A decision is accepted only for a request that is still pending, and only once.
+- The API key and secret answers are never logged, stored in files or shown in webviews. Activity text is redacted of the active key, of values from secret-looking environment variables, and of common token formats.
+- Kode-S storage is denied to the agent through deny rules.
+
+## Testing
+
+- **Unit tests (Vitest)** for the Coordinator, ProofChecker, CommandRunner, SetupDiscovery, Credentials and prompt parsing. They use a scripted fake `AgentAdapter` and real child processes in temporary folders.
+- **Adapter tests** for ClaudeAdapter. The SDK's `query` is replaced by recorded message streams. The tests check the options built for each run: cwd, `additionalDirectories`, `settingSources`, the agent's model, effort and instructions, tools, modes, rules, and an environment that carries the key only to the child process. They also cover `canUseTool` decisions, question answers, cancel, budget stop and resume.
+- **Integration tests** (`@vscode/test-electron`) for activation, the API key flow, views, commands and the request flow.
+- **Live qualification:** a manual, recorded run with a real API key on disposable folders before each release.
+
+## Packaging
+
+- The extension is bundled with esbuild (`vscode:prepublish` builds it minified, without sourcemaps). The VSIX holds `dist/` and the Agent SDK's own files only (about 1.6 MB), so one package serves every platform.
+- **The runtime is not shipped.** The SDK's native Claude Code binary is over 300 MB per platform. The build pins each platform package's npm URL and sha512 from `package-lock.json` into `dist/runtime.json`; the first time Kode-S needs Claude, `src/core/runtime.ts` downloads that package (with progress and Cancel), checks the hash, extracts only the binary into global storage (`runtime/<version>-<platform>/`, shared by all windows), and removes older versions. A hash mismatch discards the download. A development build uses the platform package in its own `node_modules`.
+- Users with an installed `claude` executable can use it instead with `kodeS.claudeExecutable`.
+- **Kode-S: Check Setup** checks that the runtime starts and that the credentials work, using a minimal call.

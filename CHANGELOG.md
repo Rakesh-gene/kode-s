@@ -1,0 +1,18 @@
+# Changelog
+
+## 0.2.0: first public preview
+
+- **One small package for every platform.** The extension is about 1.6 MB instead of 164 MB per platform. Anthropic's Claude runtime is downloaded once, on first use, from registry.npmjs.org and checked against the hash recorded at build time. `kodeS.claudeExecutable` uses an installed `claude` instead.
+- **Specs follow OpenSpec.** Acceptance criteria are requirements stated with SHALL or MUST, with GIVEN/WHEN/THEN scenarios, checked against OpenSpec's strict rules before approval. The spec sheet shows the scenarios, and **Open as OpenSpec** and **Export as OpenSpec** write the spec as an OpenSpec change. Task prompts include the scenarios.
+- Amazon Bedrock, Google Vertex AI and Microsoft Foundry are marked as preview.
+- Fixed: a closed feature chat no longer reports "Webview is disposed".
+
+## 0.1.x: private builds
+
+- **0.1.9:** **Open Changes** shows a changed file's diff against the last commit, for folders outside the workspace too.
+- **0.1.8:** **Cancel feature** in the chat and the Features view. A planner that finds nothing to build stops at once, without paid correction rounds. **Fix** is offered only where it can run.
+- **0.1.7:** The Folders view marks files like the Explorer: Git status letters and colors, colored folders, dimmed gitignored entries. Removing a folder releases it at once.
+- **0.1.6:** The Folders view lists each folder's files and opens them.
+- **0.1.5:** Project maps and setup suggestions for every mainstream language; hidden tool folders and `.gitignore` entries are skipped.
+- **0.1.4:** Resumed runs count only their own cost; leaner task file lists.
+- **0.1.0–0.1.3:** Kodespaces, agents, folder setup, planning with questions, approval, implementation with permission requests, proof from test reports (integration and UI automation), repairs, budgets, the feature chat, project maps and test inventories.

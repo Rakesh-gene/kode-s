@@ -1,0 +1,317 @@
+import * as assert from 'node:assert';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as vm from 'node:vm';
+import * as vscode from 'vscode';
+import { getApi, ScriptedAgent, stub, waitFor, type Api, type Script } from './support';
+
+interface Handle {
+  html: string;
+  id?: string;
+  receive(m: unknown): Promise<unknown>;
+  dispose(): void;
+}
+type PanelApi = Api & {
+  panels: { draftFeature(): Handle | undefined; feature(id: string): Handle | undefined; agent(name?: string): Handle | undefined };
+  kodespace: { current?: { agents: Record<string, { model: string; effort: string; description?: string }> } };
+};
+
+const TEST_ID = 'multiply multiplies two numbers';
+const SPEC = {
+  title: 'Multiply via chat',
+  summary: 'Add multiply(a, b).',
+  change: 'add-multiply',
+  why: 'The calculator has no multiplication, so users have to repeat additions to get a product.',
+  criteria: [{ id: 'C1', name: 'Multiply returns the product', capability: 'calculator', text: 'multiply(a, b) SHALL return a*b.', scenarios: [{ name: 'Two numbers', when: ['multiply(3, 4) is called'], then: ['it returns 12'] }] }],
+  tasks: [{ id: 'T1', folder: 'calc', agent: 'coder', title: 'Add multiply', instructions: 'Add multiply and its test.' }],
+  proofs: [{ criterion: 'C1', folder: 'calc', command: 'test', kind: 'integration', tests: [TEST_ID] }],
+};
+
+const plan =
+  (ask: boolean): Script =>
+  async (ctl) => {
+    let note = '';
+    if (ask) {
+      const d = await ctl.ask({ kind: 'question', questions: [{ question: 'Integers only?', options: [{ label: 'Yes' }, { label: 'No' }] }] });
+      note = `Answer was ${JSON.stringify(d.answers)}\n`;
+    }
+    return { finalMessage: `${note}\`\`\`json\n${JSON.stringify(SPEC)}\n\`\`\``, costUsd: 0.1 };
+  };
+const impl =
+  (value: string, askPermission = false): Script =>
+  async (ctl) => {
+    if (askPermission) {
+      const d = await ctl.ask({ kind: 'permission', toolName: 'Bash', input: { command: 'npx eslint --fix .' }, reason: 'not a declared command' });
+      if (d.type !== 'allow-once') throw new Error(`expected allow-once, got ${d.type}`);
+    }
+    fs.writeFileSync(path.join(ctl.spec.folder, 'impl.json'), JSON.stringify({ multiply: value }));
+    return { finalMessage: `HANDOFF: multiply is ${value}`, costUsd: 0.2 };
+  };
+const diagnose =
+  (strategy: string): Script =>
+  async () => ({ finalMessage: JSON.stringify({ diagnosis: 'multiply is wrong', strategy, folder: 'calc', instructions: 'use *' }), costUsd: 0.05 });
+
+/** The latest `state` message the chat page received for this feature. */
+function lastState(api: Api, id: string): Record<string, any> | undefined {
+  for (let i = api.webviewTraffic.length - 1; i >= 0; i--) {
+    const m = JSON.parse(api.webviewTraffic[i]);
+    if (m.type === 'state' && m.feature?.id === id) return m;
+  }
+  return undefined;
+}
+
+/** Extracts the page script and compiles it, so a syntax error can't ship as a blank panel. */
+function compilePageScript(html: string): void {
+  const m = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(m, 'page has a nonce script');
+  assert.doesNotThrow(() => new vm.Script(m![1]), 'page script compiles');
+  assert.ok(!/ style="/.test(html.replace(/<style[\s\S]*?<\/style>/, '')), 'no inline style attributes (blocked by the CSP)');
+}
+
+async function idle(api: Api, id: string, status: string, timeout = 60000): Promise<void> {
+  await waitFor(async () => (await api.coordinator.getFeature(id))?.status === status && api.coordinator.activeFeatureId === undefined, timeout, `status ${status}`);
+}
+
+describe('Feature chat: describe → questions → spec sheet → approve → implement → fix, all in the chat', () => {
+  let api: PanelApi;
+  let restore: (() => void)[] = [];
+
+  beforeEach(async () => {
+    api = (await getApi()) as PanelApi;
+    await waitFor(() => api.coordinator.activeFeatureId === undefined, 30000, 'idle');
+    // Decisions must come from the chat: the quick-pick form and the modal must not be used.
+    const info = stub(api, 'info', () => undefined);
+    const warn = stub(api, 'warn', () => undefined);
+    const pick = stub(api, 'pick', () => {
+      throw new Error('the quick pick must not be used');
+    });
+    const modal = stub(api, 'modal', () => {
+      throw new Error('the modal must not be used');
+    });
+    restore = [info.restore, warn.restore, pick.restore, modal.restore];
+  });
+  afterEach(async function () {
+    restore.forEach((r) => r());
+    if (this.currentTest?.state === 'failed') console.log('--- Kode-S log tail:\n' + api.log.lines.slice(-40).join(''));
+  });
+
+  it('New Feature opens a chat; the description, answers, approval and permission are all given there', async () => {
+    const agent = new ScriptedAgent([plan(true), impl('correct', true)]);
+    api.setAdapter(agent);
+
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.newFeature'), undefined, 'no feature before the description is sent');
+    const chat = api.panels.draftFeature();
+    assert.ok(chat, 'a draft chat is open');
+    compilePageScript(chat.html);
+    await chat.receive({ type: 'ready' });
+    const draft = api.webviewTraffic.map((t) => JSON.parse(t)).reverse().find((m) => m.type === 'state' && m.draft);
+    assert.strictEqual(draft.composer.mode, 'describe');
+
+    await chat.receive({ type: 'send', text: 'Add a multiply(a, b) function', budgetUsd: 4 });
+    const id = chat.id!;
+    assert.ok(id, 'sending the description created the feature');
+    assert.strictEqual(api.panels.feature(id)?.html, chat.html, 'the chat is now the feature panel');
+    assert.strictEqual(api.panels.draftFeature(), undefined);
+
+    // Claude's question appears in the chat and is answered there.
+    await waitFor(() => (lastState(api, id)?.requests ?? []).some((r: { kind: string }) => r.kind === 'question'), 20000, 'question in chat');
+    const q = lastState(api, id)!.requests[0];
+    assert.strictEqual(q.questions[0].question, 'Integers only?');
+    await chat.receive({ type: 'decide', requestId: q.id, decision: { type: 'answer', answers: { 'Integers only?': 'Yes' } } });
+
+    // The spec sheet waits for approval; the message box now asks for changes.
+    await idle(api, id, 'awaiting-approval');
+    await waitFor(() => lastState(api, id)?.spec?.title === SPEC.title, 10000, 'spec sheet in chat');
+    let s = lastState(api, id)!;
+    assert.strictEqual(s.composer.mode, 'feedback');
+    assert.strictEqual(s.feature.budgetUsd, 4);
+    assert.strictEqual(agent.runs.length, 1, 'nothing is implemented before approval');
+
+    await chat.receive({ type: 'approve' });
+    assert.strictEqual((await api.coordinator.getFeature(id))!.status, 'approved');
+    assert.strictEqual(agent.runs.length, 1, 'approving does not start work');
+
+    await chat.receive({ type: 'implement' });
+    await waitFor(() => (lastState(api, id)?.requests ?? []).some((r: { kind: string }) => r.kind === 'permission'), 20000, 'permission in chat');
+    s = lastState(api, id)!;
+    assert.strictEqual(s.composer.mode, 'disabled', 'the message box is off while Claude works');
+    const p = s.requests.find((r: { kind: string }) => r.kind === 'permission');
+    assert.strictEqual(p.toolName, 'Bash');
+    assert.match(p.summary, /eslint/);
+    // A malformed decision is ignored; the request stays pending.
+    await chat.receive({ type: 'decide', requestId: p.id, decision: { type: 'answer', answers: { x: 'y' } } });
+    assert.strictEqual(api.coordinator.pendingRequests().length, 1);
+    await chat.receive({ type: 'decide', requestId: p.id, decision: { type: 'allow-once' } });
+
+    await idle(api, id, 'passed');
+    // The transcript the chat shows includes the user's message, Claude's activity and the decisions.
+    // (The first entries arrive in the chat's initial `activityAll` batch, later ones live.)
+    const activity = api.webviewTraffic
+      .map((t) => JSON.parse(t))
+      .flatMap((m) => (m.type === 'activity' ? [m.entry] : m.type === 'activityAll' ? m.entries : []));
+    assert.ok(activity.some((e) => e.kind === 'user' && e.text === 'Add a multiply(a, b) function'));
+    assert.ok(activity.some((e) => e.kind === 'request' && /Allowed once/.test(e.text)));
+    assert.ok(activity.some((e) => e.kind === 'command' && /C1 .*passed/.test(e.text)));
+    chat.dispose();
+  });
+
+  it('a failure is fixed from the chat: only a diagnosis and a fix run, guided by the note', async () => {
+    const agent = new ScriptedAgent([
+      plan(false),
+      impl('wrong'),
+      diagnose('swap the operands'),
+      impl('wrong'),
+      diagnose('use a lookup table'),
+      impl('wrong'),
+      diagnose('rewrite with bigint'),
+      impl('wrong'),
+      diagnose('multiply with the star operator'),
+      impl('correct'),
+    ]);
+    api.setAdapter(agent);
+    const id = (await vscode.commands.executeCommand('kodeS.newFeature', { description: 'Multiply, fixed from chat', budgetUsd: 5 })) as string;
+    const chat = api.panels.feature(id)!;
+    await idle(api, id, 'awaiting-approval');
+    await chat.receive({ type: 'approve' });
+    await chat.receive({ type: 'implement' });
+    await idle(api, id, 'failed');
+    await waitFor(() => lastState(api, id)?.composer?.mode === 'fix', 10000, 'fix mode');
+    assert.strictEqual(lastState(api, id)!.canFix, true);
+
+    const before = agent.runs.length;
+    await chat.receive({ type: 'send', text: 'multiply must use * not +' });
+    await idle(api, id, 'passed');
+    assert.deepStrictEqual(agent.runs.slice(before).map((r) => `${r.agent.name}:${r.mode}`), ['diagnoser:read-only', 'coder:write']);
+    assert.ok(agent.runs.slice(before).every((r) => r.prompt.includes('multiply must use * not +') && r.prompt.includes('Failures to fix (only these)')));
+    chat.dispose();
+  });
+
+  it('the spec sheet opens the spec as an OpenSpec change and exports it into a folder on request', async () => {
+    api.setAdapter(new ScriptedAgent([plan(false)]));
+    const id = (await vscode.commands.executeCommand('kodeS.newFeature', { description: 'Multiply for OpenSpec', budgetUsd: 2 })) as string;
+    const chat = api.panels.feature(id)!;
+    await idle(api, id, 'awaiting-approval');
+    assert.match(chat.html, /send\('openSpec'\)/);
+    assert.match(chat.html, /send\('exportOpenSpec'\)/);
+
+    // Open as OpenSpec: the copy Kode-S keeps in its storage, never in the folder.
+    await chat.receive({ type: 'openSpec' });
+    await waitFor(() => /[\\/]openspec[\\/]changes[\\/]add-multiply[\\/]proposal\.md$/.test(vscode.window.activeTextEditor?.document.uri.fsPath ?? ''), 10000, 'proposal.md open');
+    assert.ok(vscode.window.activeTextEditor!.document.uri.fsPath.startsWith(api.storageDir));
+    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+
+    // Export: written into openspec/changes/<change>/ of the folder chosen.
+    const workspace = process.env.KODES_TEST_WORKSPACE!;
+    const target = (await vscode.commands.executeCommand('kodeS.exportOpenSpec', id, { folder: 'calc', overwrite: true })) as string;
+    try {
+      assert.strictEqual(target, path.join(workspace, 'openspec', 'changes', 'add-multiply'));
+      const read = (rel: string) => fs.readFileSync(path.join(target, ...rel.split('/')), 'utf8');
+      assert.deepStrictEqual(fs.readdirSync(target).sort(), ['design.md', 'proposal.md', 'specs', 'tasks.md']);
+      assert.match(read('proposal.md'), /^# Proposal: Multiply via chat\n\n## Why\nThe calculator has no multiplication.*\n\n## What Changes\n/);
+      assert.strictEqual(
+        read('specs/calculator/spec.md'),
+        '# Delta for Calculator\n\n## ADDED Requirements\n\n### Requirement: Multiply returns the product\nmultiply(a, b) SHALL return a*b.\n\n#### Scenario: Two numbers\n- **WHEN** multiply(3, 4) is called\n- **THEN** it returns 12\n',
+      );
+      assert.match(read('tasks.md'), /- \[ \] 1\.1 Add multiply \(`calc`, agent `coder`\)/);
+    } finally {
+      fs.rmSync(path.join(workspace, 'openspec'), { recursive: true, force: true });
+    }
+    await vscode.commands.executeCommand('kodeS.cancel', id);
+    chat.dispose();
+  });
+
+  it('nothing to build stops after one planning run; Cancel feature (chat or tree) moves it to Done', async () => {
+    const nothing: Script = async () => ({
+      finalMessage: '```json\n' + JSON.stringify({ ...SPEC, title: 'Multiply exists already', summary: 'multiply already exists and is tested', tasks: [] }) + '\n```',
+      costUsd: 0.05,
+    });
+    const agent = new ScriptedAgent([nothing]);
+    api.setAdapter(agent);
+    const id = (await vscode.commands.executeCommand('kodeS.newFeature', { description: 'Multiply once more', budgetUsd: 2 })) as string;
+    const chat = api.panels.feature(id)!;
+    await idle(api, id, 'blocked');
+    assert.strictEqual(agent.runs.length, 1, 'no paid correction runs');
+    const reason = 'Claude found nothing to build. multiply already exists and is tested. Cancel the feature, or re-plan with feedback.';
+    assert.strictEqual((await api.coordinator.getFeature(id))!.reason, reason);
+    // The spec.json watcher re-checks the spec Kode-S just wrote; that must keep the reason.
+    await (api.coordinator as unknown as { specChanged(id: string): Promise<void> }).specChanged(id);
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.strictEqual((await api.coordinator.getFeature(id))!.reason, reason);
+
+    // The chat page offers Cancel feature and no Approve spec for a spec without tasks.
+    compilePageScript(chat.html);
+    assert.match(chat.html, /btn\('Cancel feature', 'cancel', 'secondary'\)/);
+    assert.match(chat.html, /if \(buildable\) btn\('Approve spec', 'approve'\)/);
+
+    // The tree lists it under Needs you, where Cancel Feature applies and Fix does not.
+    const featureNode = async (group: string) => {
+      const g = (await api.trees.features.getChildren()).find((n) => String(n.label) === group);
+      return g && (await api.trees.features.getChildren(g)).find((n) => String(n.label) === 'Multiply exists already');
+    };
+    const node = (await featureNode('Needs you'))!;
+    assert.strictEqual(node.contextValue, 'feature-blocked');
+    const menus = (vscode.extensions.getExtension('kode-s.kode-s')!.packageJSON.contributes.menus['view/item/context'] as { command: string; when: string; group: string }[]).filter((m) =>
+      m.when.startsWith('view == kodeS.features'),
+    );
+    const shows = (command: string, group: string, contextValue: string) =>
+      menus.some((m) => m.command === command && m.group.startsWith(group) && new RegExp(/viewItem =~ \/(.*)\/$/.exec(m.when)![1]).test(contextValue));
+    for (const cv of ['feature-blocked', 'feature-awaiting-approval', 'feature-approved', 'feature-implementing', 'feature-failed-fixable', 'feature-stale']) {
+      assert.ok(shows('kodeS.cancel', 'inline', cv) && shows('kodeS.cancel', '2_state', cv), `Cancel Feature on ${cv}`);
+    }
+    for (const cv of ['feature-passed', 'feature-cancelled']) assert.ok(!shows('kodeS.cancel', 'inline', cv), `no Cancel Feature on ${cv}`);
+    assert.ok(shows('kodeS.fix', 'inline', 'feature-failed-fixable') && !shows('kodeS.fix', 'inline', 'feature-blocked'), 'Fix only where it can run');
+
+    // Cancel from the chat: the feature is put aside under Done.
+    await chat.receive({ type: 'cancel' });
+    await idle(api, id, 'cancelled');
+    assert.strictEqual((await api.coordinator.getFeature(id))!.reason, 'Cancelled by you.');
+    assert.strictEqual((await featureNode('Done'))?.contextValue, 'feature-cancelled');
+    assert.strictEqual(await featureNode('Needs you'), undefined);
+    chat.dispose();
+  });
+});
+
+describe('Agent editor: one form for name, model and effort', () => {
+  let api: PanelApi;
+  before(async () => {
+    api = (await getApi()) as PanelApi;
+    api.setAdapter(new ScriptedAgent([]));
+  });
+
+  it('adds an agent, renames it and changes model and effort; errors are shown on the field', async () => {
+    await vscode.commands.executeCommand('kodeS.addAgent');
+    const form = api.panels.agent()!;
+    assert.ok(form, 'the agent form is open');
+    compilePageScript(form.html);
+    await form.receive({ type: 'ready' });
+    const state = api.webviewTraffic.map((t) => JSON.parse(t)).reverse().find((m) => m.type === 'state' && m.efforts);
+    assert.deepStrictEqual(state.models.map((m: { id: string }) => m.id), ['claude-opus-5-5', 'claude-sonnet-5-5'], 'the model list comes from the runtime');
+    assert.ok(state.efforts.includes('max'));
+
+    assert.strictEqual(await form.receive({ type: 'save', form: { name: 'Bad Name', model: 'claude-opus-5-5', effort: 'high' } }), false);
+    const errors = api.webviewTraffic.map((t) => JSON.parse(t)).reverse().find((m) => m.type === 'errors');
+    assert.ok(errors.errors.name, 'the name error is shown on the field');
+
+    assert.strictEqual(await form.receive({ type: 'save', form: { name: 'reviewer', model: 'claude-sonnet-5-5', effort: 'low', description: 'Reviews code' } }), true);
+    assert.deepStrictEqual(api.kodespace.current!.agents.reviewer, { model: 'claude-sonnet-5-5', effort: 'low', description: 'Reviews code' });
+
+    // The same form renames the agent and changes its model and effort.
+    assert.strictEqual(await form.receive({ type: 'save', form: { name: 'reviewer2', model: 'claude-opus-5-5', effort: 'max', description: 'Reviews code' } }), true);
+    assert.strictEqual(api.kodespace.current!.agents.reviewer, undefined);
+    assert.deepStrictEqual(api.kodespace.current!.agents.reviewer2, { model: 'claude-opus-5-5', effort: 'max', description: 'Reviews code' });
+    form.dispose();
+    await vscode.commands.executeCommand('kodeS.deleteAgent', 'reviewer2', false);
+  });
+
+  it('the planner keeps its name but its model and effort can change', async () => {
+    const original = { ...api.kodespace.current!.agents.planner };
+    await vscode.commands.executeCommand('kodeS.editAgent', 'planner');
+    const form = api.panels.agent('planner')!;
+    assert.strictEqual(await form.receive({ type: 'save', form: { name: 'renamed', model: 'claude-opus-5-5', effort: 'high' } }), false);
+    assert.strictEqual(await form.receive({ type: 'save', form: { name: 'planner', model: 'claude-sonnet-5-5', effort: 'medium' } }), true);
+    assert.deepStrictEqual(api.kodespace.current!.agents.planner, { model: 'claude-sonnet-5-5', effort: 'medium' });
+    assert.strictEqual(await form.receive({ type: 'save', form: { name: 'planner', model: original.model, effort: original.effort, description: original.description ?? '' } }), true);
+    assert.deepStrictEqual(api.kodespace.current!.agents.planner, original);
+    form.dispose();
+  });
+});

@@ -1,0 +1,134 @@
+import * as vscode from 'vscode';
+import { credentialEnv, looksLikeAnthropicKey, type Provider, type ProviderSettings } from '../core/credentials';
+import type { Redactor } from '../core/redact';
+import type { Ui } from './ui';
+
+const SECRET_KEY = 'kodeS.anthropicApiKey';
+
+/** Reads and writes credentials. The API key lives only in VS Code SecretStorage. */
+export class CredentialService {
+  private apiKey: string | undefined;
+  private readonly changed = new vscode.EventEmitter<void>();
+  readonly onDidChange = this.changed.event;
+
+  constructor(
+    private readonly secrets: vscode.SecretStorage,
+    private readonly redactor: Redactor,
+  ) {
+    secrets.onDidChange(async (e) => {
+      if (e.key === SECRET_KEY) {
+        await this.load();
+        this.changed.fire();
+      }
+    });
+  }
+
+  async load(): Promise<void> {
+    const key = await this.secrets.get(SECRET_KEY);
+    if (this.apiKey && this.apiKey !== key) this.redactor.removeSecret(this.apiKey);
+    this.apiKey = key;
+    this.redactor.addSecret(key);
+  }
+
+  settings(): ProviderSettings {
+    const c = vscode.workspace.getConfiguration('kodeS');
+    return {
+      provider: c.get<Provider>('provider', 'anthropic'),
+      bedrockRegion: c.get<string>('bedrock.region') || undefined,
+      vertexProjectId: c.get<string>('vertex.projectId') || undefined,
+      vertexRegion: c.get<string>('vertex.region') || undefined,
+      foundryResource: c.get<string>('foundry.resource') || undefined,
+    };
+  }
+
+  /** The variables for the agent's child process, or undefined when not connected. */
+  env(): Record<string, string> | undefined {
+    return credentialEnv(this.settings(), this.apiKey).env;
+  }
+
+  missingReason(): string | undefined {
+    return credentialEnv(this.settings(), this.apiKey).missing;
+  }
+
+  isConnected(): boolean {
+    return this.env() !== undefined;
+  }
+
+  hasApiKey(): boolean {
+    return !!this.apiKey;
+  }
+
+  async setApiKey(key: string): Promise<void> {
+    const trimmed = key.trim();
+    if (!trimmed) throw new Error('The API key is empty.');
+    this.redactor.addSecret(trimmed);
+    await this.secrets.store(SECRET_KEY, trimmed);
+    await vscode.workspace.getConfiguration('kodeS').update('provider', 'anthropic', vscode.ConfigurationTarget.Global);
+    await this.load();
+    this.changed.fire();
+  }
+
+  async removeApiKey(): Promise<void> {
+    await this.secrets.delete(SECRET_KEY);
+    await this.load();
+    this.changed.fire();
+  }
+
+  /** The Connect to Claude flow. Returns true when credentials were saved. */
+  async connect(ui: Ui, preset?: { apiKey?: string }): Promise<boolean> {
+    if (preset?.apiKey) {
+      await this.setApiKey(preset.apiKey);
+      return true;
+    }
+    const choice = await ui.pick(
+      [
+        { label: 'API key', description: 'An Anthropic API key from the Claude Console', id: 'anthropic' as Provider },
+        { label: 'Amazon Bedrock', description: 'Preview, not yet verified: uses the AWS credentials already set up on this machine', id: 'bedrock' as Provider },
+        { label: 'Google Vertex AI', description: 'Preview, not yet verified: uses Google Cloud application default credentials', id: 'vertex' as Provider },
+        { label: 'Microsoft Foundry', description: 'Preview, not yet verified: uses the Azure credentials already set up on this machine', id: 'foundry' as Provider },
+      ],
+      { title: 'Connect to Claude', placeHolder: 'How should Kode-S reach Claude?' },
+    );
+    if (!choice) return false;
+    const cfg = vscode.workspace.getConfiguration('kodeS');
+    const g = vscode.ConfigurationTarget.Global;
+    switch (choice.id) {
+      case 'anthropic': {
+        const key = await ui.inputBox({
+          title: 'Anthropic API key',
+          prompt: 'Paste your API key. It is stored only in VS Code secret storage.',
+          password: true,
+          placeHolder: 'sk-ant-…',
+          validateInput: (v) => (v.trim() === '' ? 'Enter a key.' : looksLikeAnthropicKey(v) ? undefined : 'This does not look like an Anthropic API key (sk-ant-…). Press Enter to use it anyway.'),
+        });
+        if (!key) return false;
+        await this.setApiKey(key);
+        return true;
+      }
+      case 'bedrock': {
+        const region = await ui.inputBox({ title: 'Amazon Bedrock region', value: this.settings().bedrockRegion ?? 'us-east-1' });
+        if (!region) return false;
+        await cfg.update('bedrock.region', region.trim(), g);
+        break;
+      }
+      case 'vertex': {
+        const project = await ui.inputBox({ title: 'Google Cloud project ID', value: this.settings().vertexProjectId ?? '' });
+        if (!project) return false;
+        const region = await ui.inputBox({ title: 'Vertex AI region', value: this.settings().vertexRegion ?? 'us-east5' });
+        if (!region) return false;
+        await cfg.update('vertex.projectId', project.trim(), g);
+        await cfg.update('vertex.region', region.trim(), g);
+        break;
+      }
+      case 'foundry': {
+        const resource = await ui.inputBox({ title: 'Microsoft Foundry resource name', value: this.settings().foundryResource ?? '' });
+        if (!resource) return false;
+        await cfg.update('foundry.resource', resource.trim(), g);
+        break;
+      }
+    }
+    await cfg.update('provider', choice.id, g);
+    this.changed.fire();
+    return true;
+  }
+}

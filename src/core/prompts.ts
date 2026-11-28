@@ -1,0 +1,301 @@
+import type { Criterion, FolderSetup, Kodespace, ProofResult, RepairAttempt, Spec, SpecTask, CommandOutcome } from './types';
+import { extractJson } from './spec';
+import { SUPPORTED_REPORTS } from './reports';
+
+/** Appended to every run's system prompt. */
+export const KODE_S_ROLE = [
+  'You are working inside Kode-S, a VS Code extension that coordinates feature work.',
+  'Kode-S decides when a feature is done by running the declared build and test commands itself and reading their test reports.',
+  'Your own statements about passing tests are not evidence, so make the named tests real and runnable.',
+  'Only edit files in your task folder. Other kodespace folders are readable for context and belong to their own tasks.',
+  'If you are unsure what the user wants, ask with the AskUserQuestion tool rather than guessing.',
+].join('\n');
+
+/** What the planner learns about a folder's own Claude configuration (from discovery). */
+export interface FolderConfigInfo {
+  claudeMd: boolean;
+  skills: string[];
+  subagents: string[];
+}
+
+function describeFolders(
+  ks: Kodespace,
+  setups: Record<string, FolderSetup | undefined>,
+  configs: Record<string, FolderConfigInfo | undefined> = {},
+  contexts: Record<string, string | undefined> = {},
+): string {
+  return Object.entries(ks.folders)
+    .map(([alias, f]) => {
+      const setup = setups[alias];
+      const lines = [`### ${alias}: ${f.path}`];
+      if (!setup) {
+        lines.push('- not set up');
+      } else {
+        const proofCmds = Object.entries(setup.commands).filter(([, c]) => c.report);
+        const otherCmds = Object.entries(setup.commands).filter(([, c]) => !c.report);
+        lines.push(
+          proofCmds.length
+            ? `- commands that can prove criteria (they write a test report):\n${proofCmds.map(([n, c]) => `    - "${n}": \`${c.run.join(' ')}\` → ${c.report} (${c.report_format ?? 'auto'})`).join('\n')}`
+            : '- ⚠ NO command writes a test report, so nothing in this folder can be proven yet. See "Adding a proof command".',
+        );
+        if (otherCmds.length) lines.push(`- other commands (no report, not usable as proof): ${otherCmds.map(([n, c]) => `"${n}" (\`${c.run.join(' ')}\`)`).join(', ')}`);
+        if (setup.verify.length) lines.push(`- verify (must pass for every feature): ${setup.verify.join(', ')}`);
+      }
+      const cfg = configs[alias];
+      if (cfg?.claudeMd) lines.push(`- read ${f.path}${f.path.endsWith('\\') || f.path.endsWith('/') ? '' : '/'}CLAUDE.md first: it describes the folder's conventions and how it proves behaviour`);
+      if (cfg?.skills.length) lines.push(`- skills (load with the Skill tool, or read .claude/skills/<name>/SKILL.md): ${cfg.skills.join(', ')}`);
+      if (cfg?.subagents.length) lines.push(`- subagents its implementing agent can use: ${cfg.subagents.join(', ')}`);
+      if (contexts[alias]) lines.push('', contexts[alias]!);
+      return lines.join('\n');
+    })
+    .join('\n\n');
+}
+
+function describeAgents(ks: Kodespace): string {
+  return Object.entries(ks.agents)
+    .filter(([name]) => name !== 'planner' && name !== 'diagnoser')
+    .map(([name, a]) => `- ${name}: ${a.description ?? 'general coding'} (model ${a.model}, effort ${a.effort})`)
+    .join('\n');
+}
+
+/** A criterion's scenarios as indented GIVEN/WHEN/THEN lines, for task prompts. */
+function scenarioLines(c: Criterion): string {
+  return (c.scenarios ?? [])
+    .map((s) => `\n  - Scenario "${s.name}": ${[...(s.given ?? []).map((g) => `GIVEN ${g}`), ...s.when.map((w) => `WHEN ${w}`), ...s.then.map((t) => `THEN ${t}`)].join('; ')}`)
+    .join('');
+}
+
+export const SPEC_SCHEMA = `{
+  "change": "add-todo-persistence",
+  "title": "short feature title",
+  "why": "why this change is needed, in 1 to 3 sentences (50 to 1000 characters)",
+  "summary": "one or two sentences on what changes",
+  "criteria": [{ "id": "C1", "capability": "todo-persistence", "name": "Todo saved to the database",
+                 "text": "The system SHALL save each new todo to the database.",
+                 "scenarios": [{ "name": "Create a todo", "given": ["a signed-in user"], "when": ["the user adds the todo \\"Buy milk\\""], "then": ["the todo is stored in the database", "it is listed after a page reload"] }] }],
+  "tasks": [{ "id": "T1", "folder": "<alias>", "agent": "<agent name>", "title": "...", "instructions": "what to change, including the tests to write", "size": "small" | "medium" | "large",
+              "files": [{ "path": "<path relative to the task folder>", "lines": "40-120", "why": "what to change or look at there", "new": false }] }],
+  "proofs": [{ "criterion": "C1", "folder": "<alias>", "command": "<a command with a report, listed above or added under setup>", "kind": "integration" | "ui", "tests": ["exact test ID as it appears in the report"] }],
+  "setup": [{ "folder": "<alias>", "name": "<new command name>", "run": ["npm", "run", "test:ui"], "report": "<report path inside the folder>", "report_format": "auto" | "jest" | "playwright" | "junit" | "trx" | "minimal", "timeout_seconds": 900, "reason": "why the folder needs this command" }]
+}
+("setup" is optional: leave it out unless a proof needs a command the folder does not have.)`;
+
+export function planningPrompt(
+  description: string,
+  ks: Kodespace,
+  setups: Record<string, FolderSetup | undefined>,
+  feedback?: string,
+  previousSpec?: Spec,
+  configs: Record<string, FolderConfigInfo | undefined> = {},
+  contexts: Record<string, string | undefined> = {},
+): string {
+  const hasMaps = Object.values(contexts).some(Boolean);
+  return `Plan this feature. Do not change any files: inspect the folders read-only.
+
+## Feature
+${description}
+
+## Kodespace folders and what each can prove today
+${describeFolders(ks, setups, configs, contexts)}
+
+## Agents you can assign to tasks
+${describeAgents(ks)}
+
+## Start from the code that exists
+${
+  hasMaps
+    ? `Each folder above comes with a project map that Kode-S built from the code: its endpoints, UI routes, the tests that exist today, packages, signatures and files. Use it instead of exploring:
+- Find what already exists in the map. Do not Glob or list whole folders to rediscover it; read only the files you need to confirm details (and each folder's CLAUDE.md and relevant skills).`
+    : `Before writing the spec, read the code the feature touches in every folder (and each folder's CLAUDE.md and relevant skills, listed above):
+- Find what already exists: endpoints, pages, components, tests.`
+}
+- Do not plan work that is already done; describe the gap between the code today and the request.
+- If nothing needs to change (the request is already met, or the user declined the work in your questions), reply with a spec whose "tasks" list is empty and say why in "summary". Kode-S stops there and the user cancels the feature or re-plans; you can't cancel it yourself.
+- Find how each folder proves behaviour today: its test runners and the exact test IDs they report (xUnit DisplayName or method names, describe/it titles, a runner's list of IDs).
+- When behaviour the feature relies on already exists and an existing test already covers it, prove that criterion with the existing test's exact ID and add no task for it.
+- For each task, list in "files" the files the implementing agent will change or create (paths relative to the task folder, with line ranges when you know them, and "new": true for files it creates), plus at most three existing files to read for patterns to follow. Keep it to what the task needs: usually no more than 8 entries. Do not list CLAUDE.md or .claude/ files (they load automatically) or files in other folders (the task can only edit its own folder; describe what it needs from another folder, such as an endpoint's shape, in the instructions). Estimate each task's "size".
+
+## The spec follows OpenSpec
+Kode-S writes every spec as an OpenSpec change (proposal, tasks and delta specs), so write it that way:
+- "change": the change name in kebab-case, starting with a verb ("add-…", "update-…", "fix-…", "remove-…").
+- "why": why the change is needed, 50 to 1000 characters.
+- Each criterion is one requirement: a short "name", a kebab-case "capability" (the area of behaviour, for example "todo-persistence" or "user-auth"), and "text" that states one behaviour with SHALL or MUST in capitals, in under 500 characters, with no implementation details.
+- Each criterion has at least one scenario: a "name" and "given" (optional), "when" and "then" steps that a test can check. The proof's tests should check these scenarios.
+- At most 10 criteria. Requirement names are unique within a capability.
+
+## How the feature will be proven
+Every acceptance criterion must be proven by tests that Kode-S runs itself and reads from a test report:
+- Use **"kind": "integration"** for behaviour that can be checked through code: functions, APIs, services, data, CLIs. Prefer this when it fully covers the criterion.
+- Use **"kind": "ui"** (UI automation, for example Playwright) for behaviour a user sees or clicks through in a UI, when an integration test can't show it. A UI change (a page, a form, a button) is proven by UI automation in the folder that has the UI, not by tests of the backend it calls.
+- The proof's "command" must be a command listed above for that folder that writes a report, or one you add under "setup". Never use any other command name.
+- "tests" lists the exact test IDs as the report will show them. For Vitest/Jest use the full name: describe titles and the test title joined with single spaces. For Playwright use describe titles and the test title joined with single spaces. For JUnit use "classname.name" (pytest: "tests.test_file.TestClass.test_name"; Maven/Gradle: "package.Class.method"; Go: the test function name; PHPUnit: "Namespace.Class.testMethod"; GoogleTest: "Suite.Name"). For Mocha and RSpec use the full title (describe titles and the test title joined with single spaces); for Dart use the group and test names joined with spaces. For TRX use the xUnit DisplayName when the test sets one, otherwise the fully qualified method name. For a {"tests":[{"id","status"}]} report use the runner's own IDs.
+- The tasks must write the tests for new behaviour. Do not add tasks that only run tests, because Kode-S runs them.
+
+## Adding a proof command
+If a criterion can only be proven in a folder that has no suitable command with a report:
+- If the folder already has a test runner that writes a machine-readable report (look at package.json scripts, the tests/ folder, CLAUDE.md and its skills), add a command for it under "setup" with the exact report path and format. Kode-S reads ${SUPPORTED_REPORTS}. A report path can be a folder of XML files (Maven, Gradle).
+- If the folder has no such runner, a task may create one using only tools and packages already installed in that folder, and you add its command under "setup". If that needs new packages or anything else the user should decide, ask with AskUserQuestion first.
+- Added commands are shown to the user and saved to the folder setup only when the spec is approved. They can never replace an existing command.
+- Never leave a criterion without a proof. If a criterion can't be proven in any of these ways, ask the user, or leave it out and say so in the summary.
+
+## Rules
+- Keep the spec proportional to the request: normally one task per folder that changes.
+- Each task has one folder and one agent from the list above (default "coder").
+- If something essential is unclear, ask with AskUserQuestion before answering.
+${feedback ? `\n## Feedback on the previous plan\n${feedback}\n` : ''}${previousSpec ? `\n## Previous spec\n\`\`\`json\n${JSON.stringify(previousSpec, null, 2)}\n\`\`\`\n` : ''}
+## Answer
+Reply with only the spec as JSON in this shape:
+${SPEC_SCHEMA}`;
+}
+
+/** Sent back to the planner (same session) when Kode-S finds the spec can't be approved. */
+export function specCorrectionPrompt(problems: string[]): string {
+  return `Kode-S checked your spec and it can't be approved yet:
+${problems.map((p) => `- ${p}`).join('\n')}
+
+Fix these problems. Every criterion needs a proof that uses a command listed for its folder, or a command you add under "setup" (only for a runner that exists or that a task creates). Use exact test IDs. If something can't be proven, ask the user with AskUserQuestion or drop the criterion and say so in the summary.
+Reply with only the corrected spec as JSON, in the same shape as before.`;
+}
+
+export function taskPrompt(
+  spec: Spec,
+  task: SpecTask,
+  ks: Kodespace,
+  handoffs: { taskId: string; folder: string; handoff: string }[],
+  resumeNote?: string,
+  folderContext?: string,
+): string {
+  const proofs = spec.proofs.filter((p) => p.folder === task.folder);
+  const start = (task.files ?? []).map((f) => `- ${f.path}${f.lines ? ` (lines ${f.lines})` : ''}${f.new ? ' (new file)' : ''}${f.why ? `: ${f.why}` : ''}`);
+  return `${resumeNote ? `${resumeNote}\n\n` : ''}Implement task ${task.id} of the approved spec "${spec.title}" in folder "${task.folder}" (${ks.folders[task.folder]?.path}).
+
+## Task
+${task.title}
+${task.instructions}
+${
+  start.length
+    ? `
+## Start here
+The planner chose these files for this task: the files to change or create, and a few to read for patterns. Read each one at most once, and only the line ranges you need when they are given. The project map below describes the rest of the folder, so search further only if something you need is missing from both.
+${start.join('\n')}
+`
+    : ''
+}${folderContext ? `\n${folderContext}\n` : ''}
+## Acceptance criteria of the whole feature
+${spec.criteria.map((c) => `- ${c.id}: ${c.text}${scenarioLines(c)}`).join('\n')}
+
+## Tests that must exist and pass in this folder
+${proofs.length ? proofs.map((p) => `- ${p.criterion} (${p.kind === 'ui' ? 'UI automation' : 'integration test'}) via "${p.command}": ${p.tests.map((t) => JSON.stringify(t)).join(', ')}`).join('\n') : '- none in this folder'}
+Write these tests with exactly these names, so they appear with these IDs in the report.
+
+${handoffs.length ? `## Notes from earlier tasks\n${handoffs.map((h) => `- ${h.taskId} (${h.folder}): ${h.handoff}`).join('\n')}\n\n` : ''}## When you are done
+End your final message with a line that starts with "HANDOFF:" followed by a short summary of what you changed and anything a later task needs to know.`;
+}
+
+export function extractHandoff(finalMessage: string): string {
+  const idx = finalMessage.lastIndexOf('HANDOFF:');
+  const text = idx >= 0 ? finalMessage.slice(idx + 'HANDOFF:'.length) : finalMessage;
+  return text.trim().slice(0, 1500);
+}
+
+/** One line per failing command or test: the only things a repair may target. */
+export function failureList(verify: CommandOutcome[], proofs: ProofResult[]): string[] {
+  return [
+    ...verify.filter((v) => !v.passed).map((v) => `command "${v.command}" in ${v.folder} failed (exit ${v.exitCode})`),
+    ...proofs
+      .filter((p) => !p.passed)
+      .flatMap((p) => {
+        const bad = p.tests.filter((t) => t.status !== 'passed');
+        return bad.length
+          ? bad.map((t) => `${p.criterion}: test ${JSON.stringify(t.id)} in ${p.folder} is ${t.status}`)
+          : [`${p.criterion}: ${p.reason ?? `proof via "${p.command}" in ${p.folder} failed`}`];
+      }),
+  ];
+}
+
+const REPAIR_SCOPE = [
+  'Scope: fix only the failures listed above. Make the smallest change that makes them pass.',
+  'Do not re-implement the feature, redo other tasks, refactor, rename, reformat or touch unrelated files.',
+  'Keep every test that passes now passing. Do not weaken, skip, rename or delete the required tests.',
+].join('\n');
+
+export function diagnosisPrompt(spec: Spec, verify: CommandOutcome[], proofs: ProofResult[], previous: RepairAttempt[], note?: string): string {
+  const failedVerify = verify.filter((v) => !v.passed);
+  const failedProofs = proofs.filter((p) => !p.passed);
+  return `Proof failed for the feature "${spec.title}". Diagnose the cause read-only. Do not change files.
+${note ? `\n## What the user says about this failure\n${note}\n` : ''}
+## Failures to fix (only these)
+${failureList(verify, proofs).map((l) => `- ${l}`).join('\n') || '- none reported'}
+
+## Failed commands
+${failedVerify.map((v) => `### ${v.folder}: ${v.command} (exit ${v.exitCode})\n\`\`\`\n${v.outputTail ?? ''}\n\`\`\``).join('\n') || '- none'}
+
+## Failed proofs
+${failedProofs
+  .map(
+    (p) =>
+      `### ${p.criterion} in ${p.folder} via ${p.command} (${p.kind})\n${p.reason ?? ''}\n${p.tests
+        .filter((t) => t.status !== 'passed')
+        .map((t) => `- ${t.status}: ${t.id}${t.message ? `\n  ${t.message.slice(0, 800)}` : ''}`)
+        .join('\n')}\n\`\`\`\n${p.outputTail ?? ''}\n\`\`\``,
+  )
+  .join('\n') || '- none'}
+
+${previous.length ? `## Earlier repair attempts (each new attempt must use a different strategy)\n${previous.map((r) => `- cycle ${r.cycle}: ${r.strategy} → ${r.outcome}`).join('\n')}\n\n` : ''}${REPAIR_SCOPE}
+
+## Answer
+Reply with only JSON:
+{ "diagnosis": "what is wrong and why", "strategy": "the approach for the fix, different from earlier ones", "folder": "<alias of the folder to fix>", "instructions": "precise, minimal fix instructions naming the files to change" }`;
+}
+
+export interface Diagnosis {
+  diagnosis: string;
+  strategy: string;
+  folder: string;
+  instructions: string;
+}
+
+export function parseDiagnosis(text: string): Diagnosis {
+  const o = extractJson(text) as Record<string, unknown>;
+  const d = {
+    diagnosis: String(o.diagnosis ?? ''),
+    strategy: String(o.strategy ?? ''),
+    folder: String(o.folder ?? ''),
+    instructions: String(o.instructions ?? ''),
+  };
+  if (!d.strategy || !d.folder) throw new Error('The diagnosis must name a strategy and a folder.');
+  return d;
+}
+
+export function fixPrompt(spec: Spec, d: Diagnosis, cycle: number, failures: string[] = [], note?: string): string {
+  return `Repair ${cycle} for the feature "${spec.title}" in folder "${d.folder}". The feature is already implemented; only these failures remain.
+
+## Failures to fix (only these)
+${failures.map((l) => `- ${l}`).join('\n') || '- see the diagnosis'}
+${note ? `\n## What the user says\n${note}\n` : ''}
+## Diagnosis
+${d.diagnosis}
+
+## Strategy
+${d.strategy}
+
+## Instructions
+${d.instructions}
+
+${REPAIR_SCOPE}
+Fix the code, not the test IDs the spec requires.
+End your final message with a line that starts with "HANDOFF:" and a short summary of exactly what you changed.`;
+}
+
+/** Two strategies are "the same" when their normalized word sets mostly overlap. */
+export function isRepeatedStrategy(strategy: string, previous: string[]): boolean {
+  const words = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w.length > 2));
+  const a = words(strategy);
+  if (a.size === 0) return previous.length > 0;
+  return previous.some((p) => {
+    const b = words(p);
+    const inter = [...a].filter((w) => b.has(w)).length;
+    const union = new Set([...a, ...b]).size;
+    return union > 0 && inter / union >= 0.8;
+  });
+}

@@ -1,0 +1,511 @@
+{
+  "name": "kode-s",
+  "displayName": "Kode-S",
+  "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
+  "version": "0.2.0",
+  "publisher": "kode-s",
+  "author": {
+    "name": "Rakesh-gene"
+  },
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "preview": true,
+  "pricing": "Free",
+  "galleryBanner": {
+    "color": "#14213d",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Rakesh-gene/kode-s.git"
+  },
+  "homepage": "https://github.com/Rakesh-gene/kode-s#readme",
+  "bugs": {
+    "url": "https://github.com/Rakesh-gene/kode-s/issues"
+  },
+  "categories": [
+    "AI",
+    "Testing"
+  ],
+  "keywords": [
+    "claude",
+    "ai",
+    "agent",
+    "spec",
+    "openspec",
+    "tests",
+    "ui automation",
+    "playwright",
+    "integration tests",
+    "spec-driven development"
+  ],
+  "engines": {
+    "vscode": "^1.140.0"
+  },
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Kode-S runs build and test commands and a coding agent, so it needs a trusted workspace."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "kodeS",
+          "title": "Kode-S",
+          "icon": "media/kode-s.svg"
+        }
+      ]
+    },
+    "views": {
+      "kodeS": [
+        {
+          "id": "kodeS.folders",
+          "name": "Folders"
+        },
+        {
+          "id": "kodeS.agents",
+          "name": "Agents"
+        },
+        {
+          "id": "kodeS.features",
+          "name": "Features"
+        },
+        {
+          "id": "kodeS.requests",
+          "name": "Requests"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "kodeS.folders",
+        "contents": "Kode-S needs credentials to reach Claude.\n[Connect to Claude](command:kodeS.connect)",
+        "when": "!kodeS.connected"
+      },
+      {
+        "view": "kodeS.folders",
+        "contents": "No kodespace is open.\n[Create Kodespace](command:kodeS.createKodespace)",
+        "when": "kodeS.connected && !kodeS.hasKodespace"
+      }
+    ],
+    "commands": [
+      {
+        "command": "kodeS.connect",
+        "title": "Connect to Claude",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.changeCredentials",
+        "title": "Change Credentials",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.removeApiKey",
+        "title": "Remove API Key",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.checkSetup",
+        "title": "Check Setup",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.createKodespace",
+        "title": "Create Kodespace",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.openKodespace",
+        "title": "Open Kodespace",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.addFolder",
+        "title": "Add Folder",
+        "category": "Kode-S",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "kodeS.addWorkspaceFolders",
+        "title": "Add Open Workspace Folders",
+        "category": "Kode-S",
+        "icon": "$(root-folder)"
+      },
+      {
+        "command": "kodeS.removeFolder",
+        "title": "Remove from Kodespace",
+        "category": "Kode-S",
+        "icon": "$(close)"
+      },
+      {
+        "command": "kodeS.refreshFolders",
+        "title": "Refresh Folders",
+        "category": "Kode-S",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "kodeS.openChanges",
+        "title": "Open Changes",
+        "category": "Kode-S",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "kodeS.openToSide",
+        "title": "Open to the Side",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.revealInOS",
+        "title": "Reveal in File Explorer",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.revealInFinder",
+        "title": "Reveal in Finder",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.copyPath",
+        "title": "Copy Path",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.setUpFolder",
+        "title": "Set Up Folder",
+        "category": "Kode-S",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "kodeS.addAgent",
+        "title": "Add Agent",
+        "category": "Kode-S",
+        "icon": "$(add)"
+      },
+      {
+        "command": "kodeS.editAgent",
+        "title": "Edit Agent",
+        "category": "Kode-S",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "kodeS.duplicateAgent",
+        "title": "Duplicate Agent",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.deleteAgent",
+        "title": "Delete Agent",
+        "category": "Kode-S",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "kodeS.newFeature",
+        "title": "New Feature",
+        "category": "Kode-S",
+        "icon": "$(add)"
+      },
+      {
+        "command": "kodeS.openFeature",
+        "title": "Open Feature",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.exportOpenSpec",
+        "title": "Export Spec as OpenSpec",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.approveSpec",
+        "title": "Approve Spec",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.implement",
+        "title": "Implement",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.continue",
+        "title": "Continue",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.cancel",
+        "title": "Cancel Feature",
+        "category": "Kode-S",
+        "icon": "$(circle-slash)"
+      },
+      {
+        "command": "kodeS.replan",
+        "title": "Re-plan",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.showRequests",
+        "title": "Show Requests",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.reviewRequest",
+        "title": "Review Request",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.showLog",
+        "title": "Show Log",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.showActivity",
+        "title": "Show Activity",
+        "category": "Kode-S",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "kodeS.fix",
+        "title": "Fix Failures",
+        "category": "Kode-S",
+        "icon": "$(wrench)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "kodeS.addFolder",
+          "when": "view == kodeS.folders && kodeS.hasKodespace",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kodeS.addWorkspaceFolders",
+          "when": "view == kodeS.folders && kodeS.hasKodespace",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kodeS.refreshFolders",
+          "when": "view == kodeS.folders && kodeS.hasKodespace",
+          "group": "navigation@3"
+        },
+        {
+          "command": "kodeS.addAgent",
+          "when": "view == kodeS.agents && kodeS.hasKodespace",
+          "group": "navigation"
+        },
+        {
+          "command": "kodeS.newFeature",
+          "when": "view == kodeS.features && kodeS.hasKodespace",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kodeS.showActivity",
+          "when": "view == kodeS.features && kodeS.hasKodespace",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "kodeS.setUpFolder",
+          "when": "view == kodeS.folders && viewItem == folder",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.removeFolder",
+          "when": "view == kodeS.folders && viewItem == folder",
+          "group": "inline@2"
+        },
+        {
+          "command": "kodeS.openChanges",
+          "when": "view == kodeS.folders && viewItem == file-changed",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.openChanges",
+          "when": "view == kodeS.folders && viewItem == file-changed",
+          "group": "navigation@0"
+        },
+        {
+          "command": "kodeS.openToSide",
+          "when": "view == kodeS.folders && viewItem =~ /^file(-changed)?$/",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kodeS.revealInOS",
+          "when": "view == kodeS.folders && viewItem =~ /^(folder|dir|file|file-changed)$/ && !isMac",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kodeS.revealInFinder",
+          "when": "view == kodeS.folders && viewItem =~ /^(folder|dir|file|file-changed)$/ && isMac",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kodeS.copyPath",
+          "when": "view == kodeS.folders && viewItem =~ /^(folder|dir|file|file-changed)$/",
+          "group": "6_copypath@1"
+        },
+        {
+          "command": "kodeS.editAgent",
+          "when": "view == kodeS.agents && viewItem == agent",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.deleteAgent",
+          "when": "view == kodeS.agents && viewItem == agent",
+          "group": "inline@2"
+        },
+        {
+          "command": "kodeS.duplicateAgent",
+          "when": "view == kodeS.agents && viewItem == agent",
+          "group": "1_edit"
+        },
+        {
+          "command": "kodeS.openFeature",
+          "when": "view == kodeS.features && viewItem =~ /^feature/",
+          "group": "1_open"
+        },
+        {
+          "command": "kodeS.fix",
+          "when": "view == kodeS.features && viewItem =~ /^feature-.*-fixable$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.cancel",
+          "when": "view == kodeS.features && viewItem =~ /^feature-(planning|awaiting-approval|approved|implementing|verifying|repairing|blocked|failed|stale)(-fixable)?$/",
+          "group": "inline@2"
+        },
+        {
+          "command": "kodeS.cancel",
+          "when": "view == kodeS.features && viewItem =~ /^feature-(planning|awaiting-approval|approved|implementing|verifying|repairing|blocked|failed|stale)(-fixable)?$/",
+          "group": "2_state@1"
+        },
+        {
+          "command": "kodeS.exportOpenSpec",
+          "when": "view == kodeS.features && viewItem =~ /^feature-(?!planning)/",
+          "group": "1_open@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "kodeS.openToSide",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.revealInOS",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.revealInFinder",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.copyPath",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.openChanges",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Kode-S",
+      "properties": {
+        "kodeS.provider": {
+          "type": "string",
+          "enum": [
+            "anthropic",
+            "bedrock",
+            "vertex",
+            "foundry"
+          ],
+          "default": "anthropic",
+          "description": "Where Kode-S reaches Claude."
+        },
+        "kodeS.bedrock.region": {
+          "type": "string",
+          "default": "",
+          "description": "AWS region for Amazon Bedrock."
+        },
+        "kodeS.vertex.projectId": {
+          "type": "string",
+          "default": "",
+          "description": "Google Cloud project for Vertex AI."
+        },
+        "kodeS.vertex.region": {
+          "type": "string",
+          "default": "",
+          "description": "Google Cloud region for Vertex AI."
+        },
+        "kodeS.foundry.resource": {
+          "type": "string",
+          "default": "",
+          "description": "Microsoft Foundry resource name."
+        },
+        "kodeS.defaultModel": {
+          "type": "string",
+          "default": "claude-opus-5-5",
+          "description": "Model given to newly created agents."
+        },
+        "kodeS.defaultEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "default": "high",
+          "description": "Effort given to newly created agents."
+        },
+        "kodeS.featureBudgetUsd": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "Default budget per feature, in US dollars."
+        },
+        "kodeS.taskTimeoutMinutes": {
+          "type": "number",
+          "default": 60,
+          "minimum": 1,
+          "description": "Default active work per task run. Time waiting on you is not counted."
+        },
+        "kodeS.claudeExecutable": {
+          "type": "string",
+          "default": "",
+          "description": "Path to an installed `claude` executable to use instead of the runtime Kode-S downloads on first use (for machines without internet access to registry.npmjs.org)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "node esbuild.mjs --production",
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc -p . --noEmit",
+    "test": "vitest run",
+    "test:integration": "node esbuild.mjs && tsc -p test/integration && node out/integration/runTest.js",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.322",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.140.0",
+    "@vscode/test-electron": "3.1.0",
+    "@vscode/vsce": "4.1.0",
+    "esbuild": "0.28.2",
+    "mocha": "^11.0.0",
+    "typescript": "~5.9.3",
+    "vitest": "5.1.0"
+  }
+}

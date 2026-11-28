@@ -1,0 +1,20 @@
+src/**
+test/**
+out/**
+docs/**
+media/screenshots/**
+scripts/**
+.github/**
+.vscode-test/**
+**/*.map
+tsconfig.json
+esbuild.mjs
+vitest.config.ts
+.claude/**
+.gitignore
+*.vsix
+# Dependencies: only the Agent SDK's own files ship. Its runtime binary (300+ MB per platform) is
+# downloaded on first use (src/core/runtime.ts); its peer packages are never loaded by its code;
+# yaml is bundled into dist/extension.js.
+node_modules/**
+!node_modules/@anthropic-ai/claude-agent-sdk/**

@@ -1,0 +1,309 @@
+import * as path from 'node:path';
+import type { Options } from '@anthropic-ai/claude-agent-sdk';
+import { describe, expect, it } from 'vitest';
+import type { AgentEvent, AgentRequest, AgentRunSpec } from '../../src/core/agent';
+import { ClaudeAdapter, bashRule, buildOptions, ruleRoot, type QueryFn } from '../../src/core/claudeAdapter';
+
+const KEY = 'sk-ant-api03-TESTKEYTESTKEYTESTKEYTESTKEY';
+const root = process.platform === 'win32' ? 'C:\\work' : '/work';
+const api = path.join(root, 'api');
+const web = path.join(root, 'web');
+const storage = path.join(root, 'storage');
+
+function runSpec(mode: 'read-only' | 'write', extra: Partial<AgentRunSpec> = {}): AgentRunSpec {
+  return {
+    folder: web,
+    otherFolders: [api],
+    prompt: 'do it',
+    mode,
+    allowedCommands: [['npm', 'run', 'build'], ['npm', 'test', '--', '--reporter=json', '--outputFile=reports/tests.json']],
+    agent: { name: 'ui-coder', model: 'claude-sonnet-5-5', effort: 'high', instructions: 'Use the design system.' },
+    maxBudgetUsd: 2.5,
+    timeoutMinutes: 30,
+    role: 'KODE-S ROLE',
+    ...extra,
+  };
+}
+
+const cfg = { storageDir: storage, credentialEnv: () => ({ ANTHROPIC_API_KEY: KEY }), baseEnv: { PATH: '/bin', ANTHROPIC_API_KEY: 'inherited-should-be-dropped', HOME: '/home/u' } };
+
+type Msg = Record<string, unknown>;
+/** A recorded stream, optionally pausing to call canUseTool like the runtime does. */
+function recorded(script: (opts: Options) => AsyncGenerator<Msg>): { fn: QueryFn; seen: Options[] } {
+  const seen: Options[] = [];
+  const fn = ((params: { options?: Options }) => {
+    seen.push(params.options!);
+    const gen = script(params.options!);
+    return Object.assign(gen, {
+      supportedModels: async () => [
+        { value: 'default', resolvedModel: 'claude-opus-5-5', displayName: 'Default', description: '', supportsEffort: true },
+        { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', description: '', supportsEffort: true },
+        { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet', description: '', supportsEffort: true },
+      ],
+      close: () => undefined,
+    });
+  }) as unknown as QueryFn;
+  return { fn, seen };
+}
+
+const init = { type: 'system', subtype: 'init', session_id: 'sess-1' };
+const result = (cost: number, text = 'done') => ({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: cost, result: text, session_id: 'sess-1' });
+
+async function collect<T>(it: AsyncIterable<T>): Promise<T[]> {
+  const out: T[] = [];
+  for await (const x of it) out.push(x);
+  return out;
+}
+
+describe('ClaudeAdapter options', () => {
+  const ac = new AbortController();
+  const canUseTool = async () => ({ behavior: 'allow' as const });
+
+  it('read-only runs: folders, setting sources, agent profile, read-only tools, no bypass', () => {
+    const o = buildOptions(runSpec('read-only'), cfg, { abortController: ac, canUseTool });
+    expect(o.cwd).toBe(web);
+    expect(o.additionalDirectories).toEqual([api]);
+    expect(o.settingSources).toEqual(['project', 'local']);
+    expect(o.model).toBe('claude-sonnet-5-5');
+    expect(o.effort).toBe('high');
+    expect(o.systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append: 'KODE-S ROLE\n\nUse the design system.' });
+    expect(o.permissionMode).toBe('default');
+    expect(o.tools).toEqual(['Read', 'Glob', 'Grep', 'AskUserQuestion', 'Skill']);
+    expect(o.tools).not.toContain('Bash');
+    expect(o.tools).not.toContain('Edit');
+    expect(o.maxBudgetUsd).toBe(2.5);
+    expect(o.includePartialMessages).toBe(true);
+    expect(o.disallowedTools).toEqual([`Read(${ruleRoot(storage)}/**)`, `Edit(${ruleRoot(storage)}/**)`]);
+    expect(o.allowDangerouslySkipPermissions).toBeUndefined();
+  });
+
+  it('write runs: acceptEdits, scoped Bash rules, deny rules for other folders and storage', () => {
+    const o = buildOptions(runSpec('write'), cfg, { abortController: ac, canUseTool });
+    expect(o.permissionMode).toBe('acceptEdits');
+    expect(o.allowedTools).toEqual(['Bash(npm run build)', 'Bash(npm test -- --reporter=json --outputFile=reports/tests.json)']);
+    expect(o.disallowedTools).toContain(`Edit(${ruleRoot(api)}/**)`);
+    expect(o.disallowedTools).toContain(`Read(${ruleRoot(storage)}/**)`);
+    expect(o.tools).toBeUndefined();
+    expect(o.hooks?.PreToolUse?.[0].matcher).toBe('Edit|Write|MultiEdit|NotebookEdit');
+    expect(['bypassPermissions', 'auto', 'dontAsk']).not.toContain(o.permissionMode);
+  });
+
+  it('the edit guard denies other kodespace folders with an explanation', async () => {
+    const o = buildOptions(runSpec('write'), cfg, { abortController: ac, canUseTool });
+    const hook = o.hooks!.PreToolUse![0].hooks[0];
+    const denied = (await hook({ hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: path.join(api, 'x.ts') } } as never, 't', { signal: ac.signal })) as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } };
+    expect(denied.hookSpecificOutput?.permissionDecision).toBe('deny');
+    expect(denied.hookSpecificOutput?.permissionDecisionReason).toMatch(/belongs to another task/);
+    const ok = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: path.join(web, 'x.ts') } } as never, 't', { signal: ac.signal });
+    expect(ok).toEqual({});
+  });
+
+  it('puts the key only in the child process environment', () => {
+    const before = process.env.ANTHROPIC_API_KEY;
+    const o = buildOptions(runSpec('write'), cfg, { abortController: ac, canUseTool });
+    expect(o.env?.ANTHROPIC_API_KEY).toBe(KEY);
+    expect(o.env?.HOME).toBe('/home/u');
+    expect(process.env.ANTHROPIC_API_KEY).toBe(before);
+    const serialized = JSON.stringify({ ...o, env: undefined });
+    expect(serialized).not.toContain(KEY);
+  });
+
+  it('resume, executable and rule helpers', () => {
+    const o = buildOptions(runSpec('write', { resumeSessionId: 'sess-9' }), cfg, { abortController: ac, canUseTool, exe: '/usr/bin/claude' });
+    expect(o.resume).toBe('sess-9');
+    expect(o.pathToClaudeCodeExecutable).toBe('/usr/bin/claude');
+    expect(bashRule(['dotnet', 'test', '--logger', 'trx;LogFileName=a b.trx'])).toBe('Bash(dotnet test --logger "trx;LogFileName=a b.trx")');
+    expect(ruleRoot('C:\\Repos\\Shop')).toMatch(process.platform === 'win32' ? /^\/\/c\/Repos\/Shop$/ : /Repos/);
+  });
+});
+
+describe('ClaudeAdapter runs (recorded streams)', () => {
+  it('maps a stream to events, session ID, final message and cost', async () => {
+    const { fn } = recorded(async function* () {
+      yield init;
+      yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hel' } }, session_id: 'sess-1' };
+      yield { type: 'assistant', message: { content: [{ type: 'text', text: 'Hello' }, { type: 'tool_use', id: 'tu1', name: 'Skill', input: { skill: 'api-client' } }] }, session_id: 'sess-1' };
+      yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: 'skill loaded' }] }] }, session_id: 'sess-1' };
+      yield result(0.42, 'All done.\nHANDOFF: added multiply');
+    });
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('write'));
+    const [events, r, sid] = await Promise.all([collect(run.events), run.result, run.sessionId]);
+    expect(sid).toBe('sess-1');
+    expect(r).toMatchObject({ status: 'completed', finalMessage: 'All done.\nHANDOFF: added multiply', costUsd: 0.42 });
+    const types = events.map((e: AgentEvent) => e.type);
+    expect(types).toEqual(['text', 'text', 'tool', 'skill', 'tool-result', 'usage']);
+    expect(events.find((e) => e.type === 'skill')).toEqual({ type: 'skill', name: 'api-client' });
+  });
+
+  it('records where the tokens went: per-call usage (deduplicated), the runtime totals, tool calls and result sizes', async () => {
+    const usage = (i: number, o: number, cr: number, cw: number) => ({ input_tokens: i, output_tokens: o, cache_read_input_tokens: cr, cache_creation_input_tokens: cw });
+    const { fn } = recorded(async function* () {
+      yield init;
+      // One API response split over two messages with the same ID counts once.
+      yield { type: 'assistant', message: { id: 'm1', usage: usage(5, 100, 17000, 3000), content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'a.ts' } }] }, session_id: 'sess-1' };
+      yield { type: 'assistant', message: { id: 'm1', usage: usage(5, 100, 17000, 3000), content: [{ type: 'tool_use', id: 't2', name: 'Glob', input: { pattern: '**' } }] }, session_id: 'sess-1' };
+      yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'x'.repeat(1200) }, { type: 'tool_result', tool_use_id: 't2', content: 'y'.repeat(300) }] }, session_id: 'sess-1' };
+      yield { type: 'assistant', message: { id: 'm2', usage: usage(3, 400, 20000, 500), content: [{ type: 'tool_use', id: 't3', name: 'Read', input: { file_path: 'b.ts' } }] }, session_id: 'sess-1' };
+      yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't3', content: 'z'.repeat(500) }] }, session_id: 'sess-1' };
+      yield { ...result(0.2), usage: usage(9, 520, 37000, 3600), num_turns: 2 };
+    });
+    const r = await new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('read-only')).result;
+    expect(r.usage).toEqual({ inputTokens: 9, outputTokens: 520, cacheReadTokens: 37000, cacheWriteTokens: 3600, turns: 2, toolCalls: { Read: 2, Glob: 1 }, toolResultChars: 2000 });
+  });
+
+  it('round-trips permission decisions through canUseTool', async () => {
+    const decisions: unknown[] = [];
+    const { fn } = recorded(async function* (opts) {
+      yield init;
+      const signal = new AbortController().signal;
+      decisions.push(await opts.canUseTool!('Bash', { command: 'npx prisma migrate dev' }, { signal, toolUseID: '1' } as never));
+      decisions.push(await opts.canUseTool!('Bash', { command: 'rm -rf x' }, { signal, toolUseID: '2' } as never));
+      decisions.push(await opts.canUseTool!('Write', { file_path: '/etc/hosts' }, { signal, toolUseID: '3', blockedPath: '/etc/hosts' } as never));
+      yield result(0.1);
+    });
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('write'));
+    const reqs: AgentRequest[] = [];
+    void (async () => {
+      for await (const req of run.requests) {
+        reqs.push(req);
+        if (reqs.length === 1) run.decide(req.id, { type: 'allow-task' });
+        if (reqs.length === 2) run.decide(req.id, { type: 'deny', message: 'Use the migration script instead' });
+        if (reqs.length === 3) run.decide(req.id, { type: 'allow-once' });
+      }
+    })();
+    await run.result;
+    expect(reqs.map((r) => r.kind === 'permission' && r.reason)).toEqual(['not a declared command', 'not a declared command', 'outside the task folder (/etc/hosts)']);
+    expect(decisions[0]).toEqual({ behavior: 'allow', updatedInput: { command: 'npx prisma migrate dev' } });
+    expect(decisions[1]).toEqual({ behavior: 'deny', message: 'Use the migration script instead' });
+    // updatedPermissions is never returned (it would write .claude/settings.local.json).
+    expect(JSON.stringify(decisions)).not.toContain('updatedPermissions');
+  });
+
+  it('answers questions keyed by question text', async () => {
+    let answer: unknown;
+    const questions = [{ question: 'Which database?', header: 'DB', options: [{ label: 'Postgres' }, { label: 'SQLite' }], multiSelect: false }];
+    const { fn } = recorded(async function* (opts) {
+      yield init;
+      answer = await opts.canUseTool!('AskUserQuestion', { questions }, { signal: new AbortController().signal, toolUseID: 'q' } as never);
+      yield result(0.05);
+    });
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('read-only'));
+    void (async () => {
+      for await (const req of run.requests) {
+        expect(req.kind).toBe('question');
+        run.decide(req.id, { type: 'answer', answers: { 'Which database?': 'SQLite' } });
+      }
+    })();
+    await run.result;
+    expect(answer).toEqual({ behavior: 'allow', updatedInput: { questions, answers: { 'Which database?': 'SQLite' } } });
+  });
+
+  it('Stop task denies with interrupt and aborts the run', async () => {
+    let decision: unknown;
+    const { fn } = recorded(async function* (opts) {
+      yield init;
+      decision = await opts.canUseTool!('Bash', { command: 'curl x' }, { signal: new AbortController().signal, toolUseID: '1' } as never);
+      await new Promise((r) => setTimeout(r, 20));
+      if (opts.abortController!.signal.aborted) throw new Error('aborted');
+      yield result(0.1);
+    });
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('write'));
+    void (async () => {
+      for await (const req of run.requests) run.decide(req.id, { type: 'stop' });
+    })();
+    const r = await run.result;
+    expect(decision).toMatchObject({ behavior: 'deny', interrupt: true });
+    // The run is aborted; the Coordinator reports it as "stopped by you".
+    expect(r.status).toBe('cancelled');
+  });
+
+  it('cancel aborts the run and closes pending requests', async () => {
+    const { fn } = recorded(async function* (opts) {
+      yield init;
+      await opts.canUseTool!('Bash', { command: 'x' }, { signal: opts.abortController!.signal, toolUseID: '1' } as never);
+      await new Promise((r) => setTimeout(r, 10));
+      if (opts.abortController!.signal.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      yield result(0.1);
+    });
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('write'));
+    const closed: string[] = [];
+    run.onRequestClosed?.((id) => closed.push(id));
+    for await (const req of run.requests) {
+      await run.cancel('user');
+      expect(closed).toContain(req.id);
+      break;
+    }
+    expect((await run.result).status).toBe('cancelled');
+  });
+
+  it('reports a budget stop', async () => {
+    const { fn } = recorded(async function* () {
+      yield init;
+      yield { type: 'result', subtype: 'error_max_budget_usd', is_error: true, total_cost_usd: 2.5, session_id: 'sess-1' };
+    });
+    const r = await new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('write')).result;
+    expect(r).toMatchObject({ status: 'budget', costUsd: 2.5 });
+  });
+
+  it('passes resume by session ID', async () => {
+    const { fn, seen } = recorded(async function* () {
+      yield { ...init, session_id: 'sess-old' };
+      yield result(0.1);
+    });
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('write', { resumeSessionId: 'sess-old' }));
+    await run.result;
+    expect(seen[0].resume).toBe('sess-old');
+    expect(await run.sessionId).toBe('sess-old');
+  });
+
+  it('never borrows another sign-in: inherited Claude session variables are stripped', () => {
+    const o = buildOptions(runSpec('write'), { ...cfg, baseEnv: { PATH: '/bin', CLAUDECODE: '1', CLAUDE_CODE_MESSAGING_TOKEN: 't', CLAUDE_CODE_OAUTH_TOKEN: 'o', CLAUDE_CONFIG_DIR: '/x', ANTHROPIC_AUTH_TOKEN: 'a' } }, { abortController: new AbortController(), canUseTool: async () => ({ behavior: 'allow' as const }) });
+    expect(Object.keys(o.env!).sort()).toEqual(['ANTHROPIC_API_KEY', 'PATH']);
+  });
+
+  it('stops a run when the runtime picks a sign-in other than the API key', async () => {
+    const { fn } = recorded(async function* () {
+      yield { ...init, apiKeySource: 'oauth' };
+      yield result(0.1);
+    });
+    const r = await new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('write')).result;
+    expect(r.status).toBe('failed');
+    expect(r.error).toMatch(/different sign-in \(oauth\)/);
+    const ok = recorded(async function* () {
+      yield { ...init, apiKeySource: 'ANTHROPIC_API_KEY' };
+      yield result(0.1);
+    });
+    expect((await new ClaudeAdapter({ ...cfg, queryFn: ok.fn }).start(runSpec('write')).result).status).toBe('completed');
+  });
+
+  it('fails clearly without credentials and lists models', async () => {
+    const { fn } = recorded(async function* () {
+      yield result(0);
+    });
+    const noCred = new ClaudeAdapter({ ...cfg, credentialEnv: () => undefined, queryFn: fn });
+    expect((await noCred.start(runSpec('write')).result).error).toMatch(/No credentials/);
+    expect((await noCred.checkSetup('claude-haiku-5-5')).kind).toBe('no-credentials');
+    // Runtime aliases are listed once, as canonical model IDs.
+    expect(await new ClaudeAdapter({ ...cfg, queryFn: fn }).listModels()).toEqual([
+      { id: 'claude-opus-5-5', name: 'Default', supportsEffort: true },
+      { id: 'claude-sonnet-5-5', name: 'Sonnet', supportsEffort: true },
+    ]);
+  });
+
+  it('Check Setup distinguishes a working key, an invalid key and a missing runtime', async () => {
+    const ok = recorded(async function* () {
+      yield { type: 'assistant', message: { content: [{ type: 'text', text: 'OK' }] } };
+      yield result(0.0001, 'OK');
+    });
+    expect((await new ClaudeAdapter({ ...cfg, queryFn: ok.fn }).checkSetup('m')).kind).toBe('ok');
+    const bad = recorded(async function* () {
+      yield { type: 'assistant', error: 'authentication_failed', message: { content: [{ type: 'text', text: 'Invalid API key' }] } };
+      yield { type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key', total_cost_usd: 0 };
+    });
+    expect((await new ClaudeAdapter({ ...cfg, queryFn: bad.fn }).checkSetup('m')).kind).toBe('invalid-key');
+    const missing = (() => {
+      throw new Error('spawn claude ENOENT');
+    }) as unknown as QueryFn;
+    expect((await new ClaudeAdapter({ ...cfg, queryFn: missing }).checkSetup('m')).kind).toBe('runtime-missing');
+  });
+});
