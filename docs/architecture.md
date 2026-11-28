@@ -130,10 +130,12 @@ Maps are cached in `context/<alias>.map.json` and keyed by the folder fingerprin
 
 ## Storage
 
-Kode-S uses `context.storageUri`, which is per VS Code workspace and outside the user's folders:
+Each kodespace has its own directory under `context.globalStorageUri`, outside the user's folders, so any window can open any kodespace (`src/core/kodespaceRegistry.ts`). The window remembers its kodespace's ID in `workspaceState`.
 
 ```text
-<storage>/
+<globalStorage>/kodespaces/<name>-<4 hex>/
+  .opened                          when it was last opened (sorts Open Kodespace)
+  .lock                            {pid} of the extension host that has it open
   kodespace.yaml                   folders, aliases, agent profiles
   setup/<alias>.yaml               reviewed folder setups
   features/<id>/feature.json       status, progress, task runs (session ID, cost, handoff), proofs, repairs
@@ -144,6 +146,8 @@ Kode-S uses `context.storageUri`, which is per VS Code workspace and outside the
 
 - The API key is kept only in `context.secrets` (VS Code `SecretStorage`).
 - Files are written atomically: write to a temporary file, then rename.
+- Switching kodespaces is refused while a feature runs. A switch closes feature, setup and agent tabs and recovers the new kodespace's features as at start-up.
+- Before 0.2.1 each VS Code workspace kept one kodespace in `context.storageUri`. On start-up that folder (and the pre-release `kode-s.kode-s` one beside it) is moved into `kodespaces/`, and absolute report paths in its features are rewritten.
 - On start-up, a feature left *implementing*, *verifying* or *repairing* becomes **blocked** ("interrupted, review and continue"). Nothing restarts silently.
 - Agent session transcripts are kept by the agent runtime under the user's home directory, not in the project folders. Kode-S stores only session IDs.
 

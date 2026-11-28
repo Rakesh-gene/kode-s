@@ -4,7 +4,7 @@
 
 A named set of existing folders that one feature can span, together with the agent profiles that work in them. Folders are added explicitly. Kode-S offers the open VS Code workspace folders, but any local folder can be added. Each folder has a short **alias**, such as `api` or `web`, which specs refer to. A folder does not need to be a Git repository. Adding a folder never copies, initializes or installs anything, and removing it from the kodespace never deletes files.
 
-A VS Code window has one kodespace open at a time. The kodespace definition is stored in extension storage, not in any folder:
+A VS Code window has one kodespace open at a time and reopens it next time. Kodespaces are saved by name in global extension storage, not in any folder, so **Open Kodespace** lists every kodespace in any window, and creating one keeps the others. A kodespace open in one window is not opened in another without a warning (a lock names the window's extension host), so two windows never run the same features. The definition looks like this:
 
 ```yaml
 name: checkout

@@ -34,7 +34,11 @@ export interface Api {
     activeFeatureId: string | undefined;
   };
   credentials: { isConnected(): boolean; hasApiKey(): boolean; load(): Promise<void>; env(): Record<string, string> | undefined };
-  kodespace: { current?: { name: string; folders: Record<string, { path: string }>; agents: Record<string, { model: string; effort: string }> } };
+  kodespace: {
+    current?: { name: string; folders: Record<string, { path: string }>; agents: Record<string, { model: string; effort: string }> };
+    currentId?: string;
+    list(): Promise<{ id: string; dir: string; name: string; folders: string[] }[]>;
+  };
   ui: Record<string, (...args: unknown[]) => Thenable<unknown>>;
   log: { lines: string[] };
   storageDir: string;

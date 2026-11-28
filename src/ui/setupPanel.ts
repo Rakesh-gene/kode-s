@@ -90,6 +90,10 @@ export class SetupPanel {
     return p;
   }
 
+  static closeAll(): void {
+    for (const p of [...SetupPanel.panels.values()]) p.panel.dispose();
+  }
+
   static get(alias: string): SetupPanel | undefined {
     return SetupPanel.panels.get(alias);
   }

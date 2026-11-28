@@ -16,6 +16,7 @@ import { CredentialService } from './ui/credentials';
 import { FeaturePanel, webviewTraffic, type FeatureActions } from './ui/featurePanel';
 import { GitDecorations, ORIGINAL_SCHEME, toFileUri } from './ui/fileDecorations';
 import { KodespaceService } from './ui/kodespaceService';
+import { KodespaceRegistry } from './core/kodespaceRegistry';
 import { RequestUi } from './ui/requests';
 import { SetupPanel } from './ui/setupPanel';
 import { AgentsTree, FeaturesTree, FoldersTree, RequestsTree, progressText } from './ui/trees';
@@ -54,23 +55,32 @@ export interface PanelHandle {
 }
 
 let coordinatorRef: Coordinator | undefined;
+let kodespaceRef: KodespaceService | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<KodeSApi> {
-  const storageUri = context.storageUri ?? vscode.Uri.joinPath(context.globalStorageUri, 'no-workspace');
-  await vscode.workspace.fs.createDirectory(storageUri);
-  const storageDir = storageUri.fsPath;
+  // Kodespaces are saved by name in global storage, so any window can open any of them
+  // (src/core/kodespaceRegistry.ts). Before 0.2.1 a window kept its one kodespace in its
+  // workspace storage; that folder is moved into the registry once. Pre-release builds were
+  // published as kode-s.kode-s, whose folder sits next to this extension's.
+  const legacyDir = (context.storageUri ?? vscode.Uri.joinPath(context.globalStorageUri, 'no-workspace')).fsPath;
+  const legacyDirs = [legacyDir, path.join(path.dirname(context.storageUri?.fsPath ?? context.globalStorageUri.fsPath), 'kode-s.kode-s', ...(context.storageUri ? [] : ['no-workspace']))];
+  const kodespacesUri = vscode.Uri.joinPath(context.globalStorageUri, 'kodespaces');
+  await vscode.workspace.fs.createDirectory(kodespacesUri);
+  const kodespacesDir = kodespacesUri.fsPath;
+  const registry = new KodespaceRegistry(kodespacesDir);
 
   const redactor = new Redactor();
   const ui = new Ui();
   const log = new Log(redactor);
   context.subscriptions.push(log);
-  const store = new Store(storageDir);
+  const store = new Store(path.join(kodespacesDir, '.none'));
   const credentials = new CredentialService(context.secrets, redactor);
   await credentials.load();
 
   const config = () => vscode.workspace.getConfiguration('kodeS');
   const claudeAdapter = new ClaudeAdapter({
-    storageDir,
+    // The agent is denied every kodespace's storage, not only the open one.
+    storageDir: kodespacesDir,
     credentialEnv: () => credentials.env(),
     claudeExecutable: () => config().get<string>('claudeExecutable') || runtime(),
     log: (l) => log.line(l),
@@ -129,7 +139,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     log: (l) => log.line(l),
   });
   coordinatorRef = coordinator;
-  await coordinator.recover();
 
   const allSpecs = async (): Promise<Spec[]> => {
     const out: Spec[] = [];
@@ -140,7 +149,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     }
     return out;
   };
-  const kodespace = new KodespaceService(store, ui, () => coordinator.adapter, allSpecs);
+  // Set once the views exist; a switch before that (the first load) has nothing to refresh.
+  let onSwitched = (): void => undefined;
+  const kodespace = new KodespaceService({
+    store,
+    registry,
+    ui,
+    state: context.workspaceState,
+    adapter: () => coordinator.adapter,
+    specs: allSpecs,
+    legacyDirs,
+    beforeSwitch: () => coordinator.assertIdle(),
+    afterSwitch: async () => {
+      FeaturePanel.closeAll();
+      SetupPanel.closeAll();
+      AgentPanel.closeAll();
+      // recover() marks features left mid-work as interrupted, as at start-up.
+      await coordinator.reset();
+      log.line(`Kodespace storage: ${kodespace.storageDir}`);
+      onSwitched();
+    },
+  });
+  kodespaceRef = kodespace;
   await kodespace.load();
 
   // ---- views
@@ -252,6 +282,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
 
   // Notify on states that need the user. Notifications only open the place where the user decides.
   const lastStatus = new Map<string, string>();
+  onSwitched = () => {
+    lastStatus.clear();
+    liveCost = undefined;
+    featuresTree.refresh();
+    requestsTree.refresh();
+    void updateStatus();
+  };
   function notifyStatus(f: Feature): void {
     const prev = lastStatus.get(f.id);
     lastStatus.set(f.id, f.status);
@@ -269,8 +306,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   }
 
   // Spec edits in the editor re-check approval.
-  const specWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(storageUri, 'features/*/spec.json'));
+  const specWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(kodespacesUri, '*/features/*/spec.json'));
+  const inOpenKodespace = (file: string) => !!kodespace.currentId && file.toLowerCase().startsWith((store.root + path.sep).toLowerCase());
   const onSpec = (uri: vscode.Uri) => {
+    if (!inOpenKodespace(uri.fsPath)) return;
     const id = path.basename(path.dirname(uri.fsPath));
     void coordinator.specChanged(id).then(() => FeaturePanel.get(id)?.refresh());
   };
@@ -279,7 +318,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   context.subscriptions.push(
     specWatcher,
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.uri.fsPath.startsWith(storageDir) && doc.uri.fsPath.endsWith('spec.json')) onSpec(doc.uri);
+      if (inOpenKodespace(doc.uri.fsPath) && doc.uri.fsPath.endsWith('spec.json')) onSpec(doc.uri);
       else scheduleStaleCheck();
     }),
   );
@@ -309,8 +348,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       return false;
     }
     if (!kodespace.current) {
-      const c = await ui.warn('Create a kodespace first.', 'Create Kodespace');
-      if (c) await vscode.commands.executeCommand('kodeS.createKodespace');
+      const c = await ui.warn('Open or create a kodespace first.', 'Open Kodespace', 'Create Kodespace');
+      if (c) await vscode.commands.executeCommand(c === 'Open Kodespace' ? 'kodeS.openKodespace' : 'kodeS.createKodespace');
       return false;
     }
     return true;
@@ -376,7 +415,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     co: coordinator,
     ks: () => kodespace.current,
     actions,
-    reportsRoot: vscode.Uri.file(path.join(storageDir, 'features')),
+    reportsRoot: kodespacesUri,
     readActivity: async (fid: string) => (await store.readActivity(fid, 800)) as ActivityEntry[],
     defaultBudgetUsd: () => config().get<number>('featureBudgetUsd', 10),
   };
@@ -447,7 +486,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   });
 
   reg('kodeS.createKodespace', (preset?: unknown) => kodespace.create(preset as { name: string; folders: string[] } | undefined));
-  reg('kodeS.openKodespace', (file?: unknown) => kodespace.open(typeof file === 'string' ? file : undefined));
+  // An argument is a saved kodespace's ID or a kodespace YAML file to import; none shows the list.
+  reg('kodeS.openKodespace', (target?: unknown) => kodespace.open(typeof target === 'string' ? target : undefined));
+  reg('kodeS.importKodespace', (file?: unknown) => kodespace.importFile(typeof file === 'string' ? file : undefined));
+  reg('kodeS.closeKodespace', () => kodespace.close());
+  reg('kodeS.deleteKodespace', (id?: unknown, confirm?: unknown) => kodespace.deleteKodespace(typeof id === 'string' ? id : undefined, confirm !== false));
+  reg('kodeS.revealKodespace', () => kodespace.reveal());
   reg('kodeS.addFolder', (paths?: unknown) => {
     kodespace.require();
     return kodespace.addFolders(Array.isArray(paths) ? (paths as string[]) : undefined);
@@ -596,7 +640,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   reg('kodeS.reviewRequest', (arg?: unknown) => requests.review(typeof arg === 'string' ? arg : undefined));
   reg('kodeS.showLog', () => log.show());
 
-  log.line(`Kode-S activated. Storage: ${storageDir}`);
+  log.line(`Kode-S activated. Kodespaces are saved in ${kodespacesDir}`);
 
   return {
     coordinator,
@@ -606,7 +650,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     requests,
     ui,
     log,
-    storageDir,
+    get storageDir() {
+      return store.root;
+    },
     webviewTraffic,
     claudeAdapter,
     trees: { folders: foldersTree, agents: agentsTree, features: featuresTree, requests: requestsTree },
@@ -633,6 +679,8 @@ function featureHandle(p: FeaturePanel | undefined): PanelHandle | undefined {
 }
 
 export async function deactivate(): Promise<void> {
-  // Closing the window stops the agent and every process Kode-S started.
+  // Closing the window stops the agent and every process Kode-S started, then lets other
+  // windows open this window's kodespace.
   await coordinatorRef?.dispose();
+  kodespaceRef?.release();
 }

@@ -15,7 +15,9 @@ import {
   validateAgentName,
   validateAlias,
 } from '../core/kodespace';
+import type { KodespaceRegistry, SavedKodespace } from '../core/kodespaceRegistry';
 import type { Store } from '../core/store';
+import { writeFileAtomic } from '../core/util';
 import type { AgentProfile, Effort, FolderSetup, Kodespace, Spec } from '../core/types';
 import { EFFORTS } from '../core/types';
 import type { Ui } from './ui';
@@ -25,28 +27,104 @@ export interface ModelChoice {
   name: string;
 }
 
-/** The open kodespace, its folders, agents and setups. Writes go to extension storage only. */
+export interface KodespaceServiceDeps {
+  store: Store;
+  registry: KodespaceRegistry;
+  ui: Ui;
+  /** Per VS Code workspace: remembers which kodespace this window has open. */
+  state: vscode.Memento;
+  adapter: () => AgentAdapter;
+  specs: () => Promise<Spec[]>;
+  /** Throws when the open kodespace must not change now (a feature is running). */
+  beforeSwitch: () => void;
+  /** Runs after the store points at another kodespace (or at none). */
+  afterSwitch: () => Promise<void>;
+  /** Storage folders used before kodespaces were saved by name; the first holding a kodespace is migrated once. */
+  legacyDirs?: string[];
+}
+
+const STATE_KEY = 'kodeS.kodespaceId';
+
+/**
+ * The open kodespace, its folders, agents and setups. Kodespaces are saved by name in global
+ * extension storage (KodespaceRegistry), never in the user's folders. Each window opens one.
+ */
 export class KodespaceService {
   private ks: Kodespace | undefined;
+  private id: string | undefined;
   private models: ModelChoice[] | undefined;
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
+  private readonly store: Store;
+  private readonly registry: KodespaceRegistry;
+  private readonly ui: Ui;
+  private readonly adapter: () => AgentAdapter;
+  private readonly specs: () => Promise<Spec[]>;
 
-  constructor(
-    private readonly store: Store,
-    private readonly ui: Ui,
-    private readonly adapter: () => AgentAdapter,
-    private readonly specs: () => Promise<Spec[]>,
-  ) {}
+  constructor(private readonly d: KodespaceServiceDeps) {
+    this.store = d.store;
+    this.registry = d.registry;
+    this.ui = d.ui;
+    this.adapter = d.adapter;
+    this.specs = d.specs;
+  }
 
   get current(): Kodespace | undefined {
     return this.ks;
   }
 
+  /** The open kodespace's ID (its folder name in storage). */
+  get currentId(): string | undefined {
+    return this.id;
+  }
+
+  /** Where the open kodespace is saved, or where all kodespaces are saved when none is open. */
+  get storageDir(): string {
+    return this.id ? this.registry.dir(this.id) : this.registry.root;
+  }
+
+  /** Opens the kodespace this window had open last time (moving an old per-workspace one first). */
   async load(): Promise<void> {
-    this.ks = await this.store.readKodespace();
+    let id = this.d.state.get<string>(STATE_KEY);
+    // Every old one is kept (each becomes a saved kodespace); the window opens the first.
+    for (const dir of this.d.legacyDirs ?? []) {
+      const adopted = await this.registry.adopt(dir).catch(() => undefined);
+      if (adopted && !id) {
+        id = adopted;
+        await this.d.state.update(STATE_KEY, id);
+      }
+    }
+    if (id && (await this.registry.exists(id))) {
+      if (this.registry.heldBy(id) === undefined) return this.switchTo(id);
+      const held = id;
+      void this.ui.warn('The kodespace this window had open is open in another VS Code window.', 'Open Anyway').then((c) => c && this.openId(held, true).catch((err: Error) => this.ui.error(err.message)));
+    }
+    // Keep the remembered ID, so the window opens it next time once the other window lets go.
+    await this.switchTo(undefined, false);
+  }
+
+  /** Points the store at a kodespace (or at none) and tells the rest of the extension. */
+  private async switchTo(id: string | undefined, remember = true): Promise<void> {
+    if (this.id && this.id !== id) this.d.beforeSwitch();
+    if (this.id && this.id !== id) this.registry.unlock(this.id);
+    this.id = id;
+    // With none open, the store points at an empty folder; nothing is written there because
+    // every command that writes needs an open kodespace.
+    this.store.use(id ? this.registry.dir(id) : path.join(this.registry.root, '.none'));
+    if (id) {
+      this.registry.lock(id);
+      await this.registry.markOpened(id);
+    }
+    if (remember) await this.d.state.update(STATE_KEY, id);
+    this.ks = id ? await this.store.readKodespace() : undefined;
     await vscode.commands.executeCommand('setContext', 'kodeS.hasKodespace', !!this.ks);
+    await this.d.afterSwitch();
     this.changed.fire();
+  }
+
+  /** Releases this window's hold on the open kodespace (VS Code is closing). */
+  release(): void {
+    if (this.id) this.registry.unlock(this.id);
   }
 
   async save(ks: Kodespace): Promise<void> {
@@ -72,11 +150,9 @@ export class KodespaceService {
 
   // ---- kodespace and folders
 
+  /** Creates a new kodespace and opens it here. The one open before stays saved in Open Kodespace. */
   async create(preset?: { name: string; folders: string[] }): Promise<boolean> {
-    if (this.ks) {
-      const ok = await this.ui.warn(`Replace the open kodespace "${this.ks.name}"? Its folders' files are not touched.`, 'Replace');
-      if (ok !== 'Replace' && !preset) return false;
-    }
+    if (this.id) this.d.beforeSwitch();
     let name = preset?.name;
     let folders = preset?.folders;
     if (!name) {
@@ -94,22 +170,155 @@ export class KodespaceService {
         folders = picked.map((p) => p.path);
       } else folders = [];
     }
-    await this.save(createKodespace(name, folders, this.defaults()));
+    await this.saveAsNew(createKodespace(name, folders, this.defaults()));
     return true;
   }
 
-  /** Opens a kodespace definition from a YAML file (for example one exported from another window). */
-  async open(file?: string): Promise<boolean> {
+  private async saveAsNew(ks: Kodespace): Promise<string> {
+    const id = this.registry.newId(ks.name);
+    await writeFileAtomic(path.join(this.registry.dir(id), 'kodespace.yaml'), YAML.stringify(ks));
+    await this.switchTo(id);
+    return id;
+  }
+
+  /** The saved kodespaces, most recently opened first. */
+  list(): Promise<SavedKodespace[]> {
+    return this.registry.list();
+  }
+
+  /**
+   * Opens a saved kodespace by ID, imports a kodespace YAML file by path, or, with no argument,
+   * lets the user choose from the saved kodespaces.
+   */
+  async open(target?: string): Promise<boolean> {
+    if (!target) return this.choose();
+    if (await this.registry.exists(target)) return this.openId(target);
+    if (/\.ya?ml$/i.test(target)) return this.importFile(target);
+    throw new Error(`No saved kodespace "${target}".`);
+  }
+
+  private async openId(id: string, confirmed = false): Promise<boolean> {
+    if (id === this.id) return true;
+    this.d.beforeSwitch();
+    if (!confirmed && this.registry.heldBy(id) !== undefined) {
+      const name = (await this.list()).find((k) => k.id === id)?.name ?? id;
+      const ok = await this.ui.modal(`"${name}" is open in another VS Code window.`, 'Opening it here too can interrupt a feature that window is running. Close it there first.', 'Open Anyway');
+      if (ok !== 'Open Anyway') return false;
+    }
+    await this.switchTo(id);
+    return true;
+  }
+
+  /** Imports a kodespace definition from a YAML file (for example a teammate's kodespace.yaml) as a new kodespace. */
+  async importFile(file?: string): Promise<boolean> {
     let target = file;
     if (!target) {
-      const picked = await this.ui.openFile('Open kodespace', { Kodespace: ['yaml', 'yml'] });
+      const picked = await this.ui.openFile('Import kodespace', { Kodespace: ['yaml', 'yml'] });
       if (!picked?.length) return false;
       target = picked[0].fsPath;
     }
     const data = YAML.parse(await fs.readFile(target, 'utf8')) as Kodespace;
     if (!data || typeof data !== 'object' || !data.folders) throw new Error('This file is not a kodespace definition.');
-    await this.save({ name: data.name ?? path.basename(target), folders: data.folders, agents: data.agents ?? createKodespace('x', [], this.defaults()).agents });
+    if (this.id) this.d.beforeSwitch();
+    await this.saveAsNew({
+      name: data.name ?? path.basename(target, path.extname(target)),
+      folders: data.folders,
+      agents: data.agents ?? createKodespace('x', [], this.defaults()).agents,
+    });
     return true;
+  }
+
+  /** The Open Kodespace list: saved kodespaces (with a delete button), then Create and Import. */
+  private async choose(): Promise<boolean> {
+    type Item = vscode.QuickPickItem & { id?: string; action?: 'create' | 'import' | 'reveal' };
+    const del: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon('trash'), tooltip: 'Delete kodespace…' };
+    const items = async (): Promise<Item[]> => {
+      const saved = await this.list();
+      const out: Item[] = saved.map((k) => ({
+        id: k.id,
+        label: k.name,
+        description: [
+          `${k.folders.length} folder${k.folders.length === 1 ? '' : 's'}`,
+          k.id === this.id ? 'open in this window' : this.registry.heldBy(k.id) !== undefined ? 'open in another window' : undefined,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        detail: k.folders.length ? k.folders.join('  ·  ') : 'No folders yet',
+        buttons: [del],
+      }));
+      if (out.length) out.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
+      out.push({ label: '$(add) Create Kodespace…', action: 'create', alwaysShow: true });
+      out.push({ label: '$(file) Import from File…', description: 'a kodespace.yaml', action: 'import', alwaysShow: true });
+      out.push({ label: '$(folder-opened) Show Where Kodespaces Are Saved', action: 'reveal', alwaysShow: true });
+      return out;
+    };
+    const qp = vscode.window.createQuickPick<Item>();
+    qp.title = 'Open Kodespace';
+    qp.placeholder = 'Choose a kodespace to open in this window';
+    qp.ignoreFocusOut = true;
+    qp.matchOnDetail = true;
+    qp.items = await items();
+    const picked = await new Promise<Item | undefined>((resolve) => {
+      qp.onDidAccept(() => resolve(qp.selectedItems[0]));
+      qp.onDidHide(() => resolve(undefined));
+      qp.onDidTriggerItemButton(async (e) => {
+        if (!e.item.id) return;
+        qp.hide();
+        await this.deleteKodespace(e.item.id).catch((err: Error) => this.ui.error(err.message));
+        resolve(undefined);
+      });
+      qp.show();
+    });
+    qp.dispose();
+    if (!picked) return false;
+    if (picked.action === 'create') return this.create();
+    if (picked.action === 'import') return this.importFile();
+    if (picked.action === 'reveal') return !!(await this.reveal());
+    return picked.id ? this.openId(picked.id) : false;
+  }
+
+  /** Closes the open kodespace in this window. It stays saved. */
+  async close(): Promise<boolean> {
+    if (!this.id) return false;
+    this.d.beforeSwitch();
+    await this.switchTo(undefined);
+    return true;
+  }
+
+  /** Deletes a saved kodespace: its definition, folder setups and features. Files in its folders are not touched. */
+  async deleteKodespace(id?: string, confirm = true): Promise<boolean> {
+    const saved = await this.list();
+    const target = id ?? (await this.ui.pick(saved.map((k) => ({ label: k.name, description: k.folders.join(', '), id: k.id })), { placeHolder: 'Kodespace to delete' }))?.id;
+    if (!target) return false;
+    const name = saved.find((k) => k.id === target)?.name ?? target;
+    if (this.registry.heldBy(target) !== undefined) throw new Error(`"${name}" is open in another VS Code window. Close it there first.`);
+    if (target === this.id) this.d.beforeSwitch();
+    if (confirm) {
+      const ok = await this.ui.modal(`Delete the kodespace "${name}"?`, 'Its features, specs, folder setups and history are deleted. Files in its folders are not touched.', 'Delete');
+      if (ok !== 'Delete') return false;
+    }
+    if (target === this.id) await this.switchTo(undefined);
+    await this.registry.remove(target);
+    return true;
+  }
+
+  /**
+   * Shows where kodespaces are saved in the OS file manager: the open kodespace's file selected in
+   * its folder, or, with none open, the folder holding every kodespace.
+   */
+  async reveal(): Promise<string> {
+    const target = this.id ? this.store.kodespaceFile : this.registry.root;
+    await fs.mkdir(this.registry.root, { recursive: true });
+    if (!this.id) {
+      // revealFileInOS selects the item in its parent, so open a child to land inside the folder.
+      const first = (await this.list())[0];
+      if (first) {
+        await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(first.dir));
+        return this.registry.root;
+      }
+    }
+    await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(target));
+    return target;
   }
 
   async addFolders(paths?: string[]): Promise<string[]> {
@@ -249,7 +458,7 @@ export class KodespaceService {
   }
 
   require(): Kodespace {
-    if (!this.ks) throw new Error('No kodespace is open. Run "Kode-S: Create Kodespace".');
+    if (!this.ks) throw new Error('No kodespace is open. Run "Kode-S: Open Kodespace" or "Kode-S: Create Kodespace".');
     return this.ks;
   }
 }

@@ -200,6 +200,11 @@ export class FeaturePanel {
     return FeaturePanel.panels.get(DRAFT);
   }
 
+  /** Closes every feature tab (another kodespace was opened). */
+  static closeAll(): void {
+    for (const p of [...new Set(FeaturePanel.panels.values())]) p.panel.dispose();
+  }
+
   static refreshAll(): void {
     for (const p of FeaturePanel.panels.values()) void p.refresh();
   }

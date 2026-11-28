@@ -54,7 +54,7 @@ Product wording follows Anthropic's branding rules: the agent is called "Claude"
 All are prefixed `Kode-S:`:
 
 - Setup: `Connect to Claude`, `Change Credentials`, `Remove API Key`, `Check Setup`
-- Kodespace: `Create Kodespace`, `Open Kodespace`, `Add Folder`, `Set Up Folder`, `Add Agent`, `Edit Agent`
+- Kodespace: `Create Kodespace`, `Open Kodespace` (the saved kodespaces, plus Create, Import from File and Show Where Kodespaces Are Saved), `Import Kodespace from File`, `Close Kodespace`, `Delete Kodespace`, `Show Where Kodespaces Are Saved`, `Add Folder`, `Set Up Folder`, `Add Agent`, `Edit Agent`
 - Feature: `New Feature`, `Open Feature`, `Show Activity`, `Approve Spec`, `Implement`, `Continue`, `Fix Failures`, `Cancel Feature`, `Re-plan`
 - Other: `Show Requests`, `Show Log`
 

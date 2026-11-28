@@ -73,6 +73,10 @@ export class AgentPanel {
     return p;
   }
 
+  static closeAll(): void {
+    for (const p of [...AgentPanel.panels.values()]) p.panel.dispose();
+  }
+
   static get(agentName: string | undefined): AgentPanel | undefined {
     return AgentPanel.panels.get(agentName ?? '__new__');
   }

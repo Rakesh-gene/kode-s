@@ -38,7 +38,7 @@ describe a feature → Claude plans a spec (OpenSpec) → you approve it
 
 1. Install Kode-S from the Marketplace.
 2. Run **Kode-S: Connect to Claude** and paste your API key. It is stored only in VS Code secret storage. Kode-S checks it with one small call (and downloads the runtime the first time).
-3. Run **Kode-S: Create Kodespace** and choose the folders a feature may touch. **Add Folder** adds any other local folder.
+3. Run **Kode-S: Create Kodespace** and choose the folders a feature may touch. **Add Folder** adds any other local folder. Kodespaces are saved by name: **Open Kodespace** lists them in any window.
 4. Expand each folder in the **Folders** view and click **Set up commands…** to review its build and test commands. **Try commands** runs them once so you can see they work.
 5. Run **Kode-S: New Feature** and describe what you want. Answer Claude's questions, review the spec sheet, click **Approve spec**, then **Implement**.
 6. Follow the work in the chat. Answer permission requests there. When the proof passes, the changes are in your folders and in Source Control.
@@ -58,7 +58,7 @@ Before a proof, Kode-S deletes old reports, runs the folder's build and the name
 
 - **What Claude sees.** The feature description, your answers, a local project map of each folder (file paths, endpoints, UI routes, signatures and test names, never file contents), and the files Claude reads or edits while it plans and implements. Requests go to Anthropic's API, or to your cloud provider if you chose one. Secret-looking files and files your `.claude` settings deny are left out of the maps.
 - **Your API key** is kept in VS Code secret storage and passed only to the runtime process. It is never written to settings, files, logs or the chat, and activity text is redacted of it.
-- **Kode-S's own data** (kodespace, specs, chats, reports, costs) lives in VS Code's extension storage, not in your folders. Your folders change only through edits and commands you approved, the test commands in your folder setup, and **Export as OpenSpec** when you use it.
+- **Kode-S's own data** (kodespaces, specs, chats, reports, costs) lives in VS Code's extension storage, not in your folders: one folder per kodespace under `globalStorage/rakeshrajaiah.kode-s/kodespaces/` in your VS Code user data. **Show Where Kodespaces Are Saved** opens it. Your folders change only through edits and commands you approved, the test commands in your folder setup, and **Export as OpenSpec** when you use it.
 - **No telemetry.** Kode-S sends nothing anywhere except to Claude (as above) and, once, to `registry.npmjs.org` for the runtime.
 
 ## Settings
@@ -75,7 +75,7 @@ Before a proof, Kode-S deletes old reports, runs the folder's build and the name
 
 ## Commands
 
-All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Add Folder, Add Open Workspace Folders, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Show Requests, Review Request and Show Log.
+All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Add Open Workspace Folders, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Show Requests, Review Request and Show Log.
 
 ## Known limitations
 

@@ -2,7 +2,7 @@
   "name": "kode-s",
   "displayName": "Kode-S",
   "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "RakeshRajaiah",
   "author": {
     "name": "Rakesh-gene"
@@ -91,7 +91,7 @@
       },
       {
         "view": "kodeS.folders",
-        "contents": "No kodespace is open.\n[Create Kodespace](command:kodeS.createKodespace)",
+        "contents": "No kodespace is open.\n[Open Kodespace](command:kodeS.openKodespace)\n[Create Kodespace](command:kodeS.createKodespace)\nKode-S saves kodespaces by name, outside your folders. [Show where](command:kodeS.revealKodespace)",
         "when": "kodeS.connected && !kodeS.hasKodespace"
       }
     ],
@@ -123,7 +123,28 @@
       },
       {
         "command": "kodeS.openKodespace",
-        "title": "Open Kodespace",
+        "title": "Open Kodespace...",
+        "category": "Kode-S",
+        "icon": "$(folder-library)"
+      },
+      {
+        "command": "kodeS.importKodespace",
+        "title": "Import Kodespace from File...",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.closeKodespace",
+        "title": "Close Kodespace",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.deleteKodespace",
+        "title": "Delete Kodespace...",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.revealKodespace",
+        "title": "Show Where Kodespaces Are Saved",
         "category": "Kode-S"
       },
       {
@@ -291,6 +312,41 @@
           "command": "kodeS.refreshFolders",
           "when": "view == kodeS.folders && kodeS.hasKodespace",
           "group": "navigation@3"
+        },
+        {
+          "command": "kodeS.openKodespace",
+          "when": "view == kodeS.folders && kodeS.connected",
+          "group": "navigation@4"
+        },
+        {
+          "command": "kodeS.openKodespace",
+          "when": "view == kodeS.folders",
+          "group": "1_kodespace@1"
+        },
+        {
+          "command": "kodeS.createKodespace",
+          "when": "view == kodeS.folders",
+          "group": "1_kodespace@2"
+        },
+        {
+          "command": "kodeS.importKodespace",
+          "when": "view == kodeS.folders",
+          "group": "1_kodespace@3"
+        },
+        {
+          "command": "kodeS.closeKodespace",
+          "when": "view == kodeS.folders && kodeS.hasKodespace",
+          "group": "2_manage@1"
+        },
+        {
+          "command": "kodeS.revealKodespace",
+          "when": "view == kodeS.folders",
+          "group": "2_manage@2"
+        },
+        {
+          "command": "kodeS.deleteKodespace",
+          "when": "view == kodeS.folders",
+          "group": "2_manage@3"
         },
         {
           "command": "kodeS.addAgent",

@@ -19,12 +19,21 @@ export async function writeOpenSpecChange(dir: string, change: OpenSpecChange): 
 const MAX_ACTIVITY_LINES = 5000;
 
 /**
- * JSON and YAML files in the extension's workspace storage:
+ * JSON and YAML files in the open kodespace's storage directory (see KodespaceRegistry):
  *
  *   kodespace.yaml, setup/<alias>.yaml, features/<id>/{feature.json,spec.json,activity.jsonl,reports/}
  */
 export class Store {
-  constructor(readonly root: string) {}
+  constructor(private dir: string) {}
+
+  get root(): string {
+    return this.dir;
+  }
+
+  /** Points the store at another kodespace's directory. */
+  use(dir: string): void {
+    this.dir = dir;
+  }
 
   get kodespaceFile(): string {
     return path.join(this.root, 'kodespace.yaml');

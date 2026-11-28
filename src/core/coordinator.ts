@@ -171,6 +171,23 @@ export class Coordinator {
 
   // ---------------------------------------------------------------- startup
 
+  /** Throws when a feature is running, so the open kodespace must not change. */
+  assertIdle(): void {
+    if (this.busy) throw new Error('A feature is running. Stop it before switching kodespaces.');
+  }
+
+  /** Forgets everything read from the previous kodespace, then recovers the new one's features. */
+  async reset(): Promise<void> {
+    this.assertIdle();
+    this.cache.clear();
+    this.mapCache.clear();
+    this.mapBuilds.clear();
+    this.requests = [];
+    this.decideFns.clear();
+    this.requestsChanged.fire([]);
+    await this.recover();
+  }
+
   /** A feature left mid-work becomes blocked. Nothing restarts silently. */
   async recover(): Promise<void> {
     for (const f of await this.d.store.listFeatures()) {

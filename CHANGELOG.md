@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- **Kodespaces are saved by name and can be reopened.** **Open Kodespace** lists every kodespace you made, in any window, with its folders; pick one to open it here. Creating a kodespace no longer replaces the open one. The Folders view's **…** menu has Open, Create, Import from File, Close, Delete and **Show Where Kodespaces Are Saved**.
+- A kodespace open in one window is not opened in another by accident, so two windows never run the same features.
+- Kodespaces from earlier versions are moved over on first start, with their features and setups.
+
 ## 0.2.0: first public preview
 
 - **One small package for every platform.** The extension is about 1.6 MB instead of 164 MB per platform. Anthropic's Claude runtime is downloaded once, on first use, from registry.npmjs.org and checked against the hash recorded at build time. `kodeS.claudeExecutable` uses an installed `claude` instead.

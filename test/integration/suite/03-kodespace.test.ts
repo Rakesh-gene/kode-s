@@ -329,4 +329,38 @@ describe('M2: kodespace, agents, folder setup', () => {
     await waitFor(() => context().some((m) => m.inventory?.some((i: { command: string; source: string }) => i.command === 'test' && i.source === 'collected')), 30000, 'collected inventory');
     panel.dispose();
   });
+
+  it('saves kodespaces by name: another one can be created, the first reopened with its setup, and one deleted', async () => {
+    const api = await getApi();
+    const calcId = api.kodespace.currentId!;
+    const calcDir = api.storageDir;
+    assert.ok(calcId && calcDir.endsWith(calcId));
+
+    // Creating another kodespace keeps the first one saved.
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.createKodespace', { name: 'scratch', folders: [] }), true);
+    const scratchId = api.kodespace.currentId!;
+    assert.notStrictEqual(scratchId, calcId);
+    assert.strictEqual(api.kodespace.current!.name, 'scratch');
+    assert.strictEqual((await api.trees.folders.getChildren()).filter((n) => n.contextValue === 'folder').length, 0);
+    const saved = await api.kodespace.list();
+    assert.deepStrictEqual(saved.map((k) => k.name).sort(), ['calc', 'scratch']);
+    assert.ok(saved.every((k) => k.dir.startsWith(path.dirname(calcDir))));
+
+    // Reopening the first brings back its folders, setup and storage.
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.openKodespace', calcId), true);
+    assert.strictEqual(api.kodespace.current!.name, 'calc');
+    assert.strictEqual(api.storageDir, calcDir);
+    await waitFor(async () => String((await api.trees.folders.getChildren())[0]?.description).startsWith('✓ ready'), 5000, 'calc reopened ready');
+
+    // Deleting removes only that kodespace's own data.
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.deleteKodespace', scratchId, false), true);
+    assert.deepStrictEqual((await api.kodespace.list()).map((k) => k.name), ['calc']);
+    assert.ok(fs.existsSync(path.join(calcDir, 'setup', 'calc.yaml')));
+
+    // Close leaves it saved; Open brings it back.
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.closeKodespace'), true);
+    assert.strictEqual(api.kodespace.current, undefined);
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.openKodespace', calcId), true);
+    assert.strictEqual(api.kodespace.current!.name, 'calc');
+  });
 });
