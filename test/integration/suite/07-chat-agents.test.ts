@@ -279,6 +279,10 @@ describe('Agent editor: one form for name, model and effort', () => {
   });
 
   it('adds an agent, renames it and changes model and effort; errors are shown on the field', async () => {
+    // A view action may pass the selected tree row; that opens the form, it is not an agent to save.
+    await vscode.commands.executeCommand('kodeS.addAgent', { agent: 'coder', label: 'coder' });
+    assert.ok(api.panels.agent(), 'Add Agent with a tree row opens the form');
+    api.panels.agent()!.dispose();
     await vscode.commands.executeCommand('kodeS.addAgent');
     const form = api.panels.agent()!;
     assert.ok(form, 'the agent form is open');

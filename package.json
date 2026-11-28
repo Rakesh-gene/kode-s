@@ -2,7 +2,7 @@
   "name": "kode-s",
   "displayName": "Kode-S",
   "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "RakeshRajaiah",
   "author": {
     "name": "Rakesh-gene"

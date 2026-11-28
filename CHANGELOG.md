@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Fixed: **Add Agent** failed with "Cannot read properties of undefined (reading 'model')" when an agent was selected in the Agents view. It now always opens the New agent form.
+
 ## 0.2.2
 
 - **Fixed: some API keys could not be entered.** A key in a format Kode-S did not recognise was blocked, although the message said Enter would use it. Now it is only a warning, spaces and line breaks picked up when pasting are removed, and a Claude subscription token (`sk-ant-oat…`) is explained instead of failing later.

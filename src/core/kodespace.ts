@@ -75,7 +75,7 @@ export function validateAgentName(name: string): string | undefined {
 }
 
 export function validateAgent(agent: AgentProfile, knownModels?: string[]): string | undefined {
-  if (!agent.model?.trim()) return 'Choose a model.';
+  if (!agent?.model?.trim()) return 'Choose a model.';
   if (knownModels && knownModels.length > 0 && !knownModels.includes(agent.model)) {
     return `The model "${agent.model}" is not available from the runtime.`;
   }

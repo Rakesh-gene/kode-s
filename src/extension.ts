@@ -9,7 +9,7 @@ import { Coordinator, type ActivityEntry } from './core/coordinator';
 import { ProofChecker } from './core/proofChecker';
 import { Redactor } from './core/redact';
 import { Store, writeOpenSpecChange } from './core/store';
-import type { Feature, Spec } from './core/types';
+import type { AgentProfile, Feature, Spec } from './core/types';
 import { ACTIVE_STATUSES } from './core/types';
 import { AgentPanel } from './ui/agentPanel';
 import { CredentialService } from './ui/credentials';
@@ -530,16 +530,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     if (alias) SetupPanel.show(alias, kodespace, coordinator, log);
   });
   // Without a preset, agents are added and edited in one form (name, model, effort, …).
+  // A preset ({ name, profile }) saves directly (tests and scripts). Anything else, such as the tree
+  // row a view action may pass, is not a preset.
+  const isAgentPreset = (p: unknown): p is { name: string; profile: AgentProfile } =>
+    !!p && typeof (p as { name?: unknown }).name === 'string' && typeof (p as { profile?: { model?: unknown } }).profile?.model === 'string';
   reg('kodeS.addAgent', (preset?: unknown) => {
     kodespace.require();
-    if (preset) return kodespace.editAgent(undefined, preset as never);
+    if (isAgentPreset(preset)) return kodespace.editAgent(undefined, preset);
     AgentPanel.show(undefined, kodespace);
     return true;
   });
   reg('kodeS.editAgent', async (arg?: unknown, preset?: unknown) => {
     const name = agentArg(arg) ?? (await ui.pick(Object.keys(kodespace.require().agents).map((a) => ({ label: a })), { placeHolder: 'Agent to edit' }))?.label;
     if (!name) return false;
-    if (preset) return kodespace.editAgent(name, preset as never);
+    if (isAgentPreset(preset)) return kodespace.editAgent(name, preset);
     AgentPanel.show(name, kodespace);
     return true;
   });
