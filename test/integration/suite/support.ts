@@ -46,7 +46,7 @@ export interface Api {
 }
 
 export async function getApi(): Promise<Api> {
-  const ext = vscode.extensions.getExtension('kode-s.kode-s');
+  const ext = vscode.extensions.getExtension('RakeshRajaiah.kode-s');
   if (!ext) throw new Error('Kode-S is not loaded.');
   return (await ext.activate()) as Api;
 }

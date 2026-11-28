@@ -250,7 +250,7 @@ describe('Feature chat: describe → questions → spec sheet → approve → im
     };
     const node = (await featureNode('Needs you'))!;
     assert.strictEqual(node.contextValue, 'feature-blocked');
-    const menus = (vscode.extensions.getExtension('kode-s.kode-s')!.packageJSON.contributes.menus['view/item/context'] as { command: string; when: string; group: string }[]).filter((m) =>
+    const menus = (vscode.extensions.getExtension('RakeshRajaiah.kode-s')!.packageJSON.contributes.menus['view/item/context'] as { command: string; when: string; group: string }[]).filter((m) =>
       m.when.startsWith('view == kodeS.features'),
     );
     const shows = (command: string, group: string, contextValue: string) =>
