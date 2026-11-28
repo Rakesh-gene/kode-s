@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { credentialEnv, looksLikeAnthropicKey, type Provider, type ProviderSettings } from '../core/credentials';
+import { credentialEnv, keyInputMessage, normalizeKey, type Provider, type ProviderSettings } from '../core/credentials';
 import type { Redactor } from '../core/redact';
 import type { Ui } from './ui';
 
@@ -99,10 +99,14 @@ export class CredentialService {
           prompt: 'Paste your API key. It is stored only in VS Code secret storage.',
           password: true,
           placeHolder: 'sk-ant-…',
-          validateInput: (v) => (v.trim() === '' ? 'Enter a key.' : looksLikeAnthropicKey(v) ? undefined : 'This does not look like an Anthropic API key (sk-ant-…). Press Enter to use it anyway.'),
+          // A plain string would be an error, which blocks Enter; an unfamiliar format is only a warning.
+          validateInput: (v) => {
+            const m = keyInputMessage(v);
+            return m && { message: m.message, severity: m.severity === 'error' ? vscode.InputBoxValidationSeverity.Error : vscode.InputBoxValidationSeverity.Warning };
+          },
         });
-        if (!key) return false;
-        await this.setApiKey(key);
+        if (!key || keyInputMessage(key)?.severity === 'error') return false;
+        await this.setApiKey(normalizeKey(key));
         return true;
       }
       case 'bedrock': {

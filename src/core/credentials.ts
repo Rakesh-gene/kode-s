@@ -66,6 +66,28 @@ export function expectedKeySource(credEnv: Record<string, string>): string | und
   return credEnv.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : undefined;
 }
 
+/** A pasted key without the spaces and line breaks copying can add. */
+export function normalizeKey(key: string): string {
+  return key.replace(/\s+/g, '');
+}
+
 export function looksLikeAnthropicKey(key: string): boolean {
-  return /^sk-ant-[A-Za-z0-9_-]{20,}$/.test(key.trim());
+  return /^sk-ant-[A-Za-z0-9_-]{20,}$/.test(normalizeKey(key));
+}
+
+/**
+ * What the key input box says about a pasted key. An error blocks Enter; a warning does not, so
+ * a key in a format Kode-S does not recognise can still be used (Connect checks it with the API).
+ */
+export function keyInputMessage(key: string): { message: string; severity: 'error' | 'warning' } | undefined {
+  const k = normalizeKey(key);
+  if (!k) return { message: 'Enter a key.', severity: 'error' };
+  if (/^sk-ant-oat/i.test(k)) {
+    return {
+      message: 'This is a Claude subscription sign-in token (sk-ant-oat…), not an API key. Create an API key in the Claude Console (console.anthropic.com, API keys).',
+      severity: 'error',
+    };
+  }
+  if (!looksLikeAnthropicKey(k)) return { message: 'This does not look like an Anthropic API key (sk-ant-…). Press Enter to use it anyway.', severity: 'warning' };
+  return undefined;
 }
