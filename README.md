@@ -75,7 +75,7 @@ Before a proof, Kode-S deletes old reports, runs the folder's build and the name
 
 ## Commands
 
-All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Add Open Workspace Folders, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Show Requests, Review Request and Show Log.
+All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Show Requests, Review Request and Show Log.
 
 ## Known limitations
 

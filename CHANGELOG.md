@@ -5,6 +5,7 @@
 - **Kodespaces are saved by name and can be reopened.** **Open Kodespace** lists every kodespace you made, in any window, with its folders; pick one to open it here. Creating a kodespace no longer replaces the open one. The Folders view's **…** menu has Open, Create, Import from File, Close, Delete and **Show Where Kodespaces Are Saved**.
 - A kodespace open in one window is not opened in another by accident, so two windows never run the same features.
 - Kodespaces from earlier versions are moved over on first start, with their features and setups.
+- **One Add Folder button.** It lists this window's open folders that are not in the kodespace yet, with **Browse…** for any other local folder (replacing the separate Add Open Workspace Folders button).
 
 ## 0.2.0: first public preview
 
