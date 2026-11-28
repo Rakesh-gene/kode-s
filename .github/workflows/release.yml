@@ -1,0 +1,29 @@
+name: Release
+# Push a tag like v0.2.0 (matching package.json's version) to publish to the Visual Studio Marketplace.
+# Needs the repository secret VSCE_PAT: an Azure DevOps personal access token with the
+# Marketplace (Manage) scope for the `RakeshRajaiah` publisher.
+on:
+  push:
+    tags: ['v*']
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Tag matches package.json
+        run: test "v$(node -p "require('./package.json').version")" = "${GITHUB_REF_NAME}"
+      - run: npm run typecheck
+      - run: npm test
+      - run: xvfb-run -a npm run test:integration
+      - run: npx vsce package --out kode-s.vsix
+      - run: npx vsce publish --packagePath kode-s.vsix
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kode-s-vsix
+          path: kode-s.vsix
