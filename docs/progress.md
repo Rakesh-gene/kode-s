@@ -82,6 +82,7 @@ Commands: `npm test` (unit), `npm run test:integration` (VS Code host), `npm run
   - Running OpenSpec's own CLI (`openspec validate --strict`) was not allowed in this session; the rules are re-implemented in `checkOpenSpec` and the generated files pass them.
   - **Fix:** the feature panel no longer sets the title of a closed panel ("Webview is disposed").
   - 150 unit + 32 integration tests green (VS Code 1.148.0).
+- 2026-11-28: ready to publish (0.2.0, MIT). LICENSE and THIRD-PARTY-NOTICES.md (Agent SDK terms, yaml ISC); README rewritten for users (requirements, data and privacy, settings, limitations, troubleshooting, three screenshots from VS Code 1.143.1); CHANGELOG; 256×256 icon; `preview`, categories AI and Testing, keywords, repository, homepage and bugs in package.json; Bedrock, Vertex and Foundry marked preview in Connect. `vsce package` gives no warnings (32 files, 1.6 MB). Public repository https://github.com/Rakesh-gene/kode-s. CI (three OSes plus packaging) and a release workflow (publishes on a `v*` tag with the `VSCE_PAT` secret) were committed but could not be pushed: the GitHub token lacks the `workflow` scope.
 
 ## Notes
 
