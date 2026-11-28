@@ -304,11 +304,6 @@
           "group": "navigation@1"
         },
         {
-          "command": "kodeS.addWorkspaceFolders",
-          "when": "view == kodeS.folders && kodeS.hasKodespace",
-          "group": "navigation@2"
-        },
-        {
           "command": "kodeS.refreshFolders",
           "when": "view == kodeS.folders && kodeS.hasKodespace",
           "group": "navigation@3"
@@ -447,6 +442,10 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "kodeS.addWorkspaceFolders",
+          "when": "false"
+        },
         {
           "command": "kodeS.openToSide",
           "when": "false"

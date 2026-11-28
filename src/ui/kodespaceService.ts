@@ -45,6 +45,12 @@ export interface KodespaceServiceDeps {
 
 const STATE_KEY = 'kodeS.kodespaceId';
 
+/** Compares paths the way the file system does (case-insensitively on Windows and macOS). */
+function pathKey(p: string): string {
+  const r = path.resolve(p);
+  return process.platform === 'linux' ? r : r.toLowerCase();
+}
+
 /**
  * The open kodespace, its folders, agents and setups. Kodespaces are saved by name in global
  * extension storage (KodespaceRegistry), never in the user's folders. Each window opens one.
@@ -321,13 +327,35 @@ export class KodespaceService {
     return target;
   }
 
+  /**
+   * Adds folders by path, or asks: the window's open workspace folders that are not in the
+   * kodespace yet are offered first, with Browse… for any other local folder.
+   */
   async addFolders(paths?: string[]): Promise<string[]> {
     const ks = this.require();
     let targets = paths;
     if (!targets) {
-      const picked = await this.ui.openFolders('Add folders to the kodespace');
-      if (!picked?.length) return [];
-      targets = picked.map((u) => u.fsPath);
+      const inKodespace = new Set(Object.values(ks.folders).map((f) => pathKey(f.path)));
+      const open = (vscode.workspace.workspaceFolders ?? []).filter((f) => !inKodespace.has(pathKey(f.uri.fsPath)));
+      let browse = open.length === 0;
+      targets = [];
+      if (open.length) {
+        const picked = await this.ui.pickMany<vscode.QuickPickItem & { path?: string }>(
+          [
+            ...open.map((f) => ({ label: `$(root-folder) ${f.name}`, description: f.uri.fsPath, path: f.uri.fsPath })),
+            { label: '$(folder-opened) Browse for another folder…', alwaysShow: true },
+          ],
+          { title: 'Add folders to the kodespace', placeHolder: 'Check folders open in this window, or Browse for any local folder' },
+        );
+        if (!picked?.length) return [];
+        targets = picked.flatMap((p) => (p.path ? [p.path] : []));
+        browse = picked.some((p) => !p.path);
+      }
+      if (browse) {
+        const chosen = await this.ui.openFolders('Add folders to the kodespace');
+        targets.push(...(chosen ?? []).map((u) => u.fsPath));
+      }
+      if (!targets.length) return [];
     }
     let next = ks;
     const aliases: string[] = [];

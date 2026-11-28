@@ -346,6 +346,31 @@ describe('M2: kodespace, agents, folder setup', () => {
     assert.deepStrictEqual(saved.map((k) => k.name).sort(), ['calc', 'scratch']);
     assert.ok(saved.every((k) => k.dir.startsWith(path.dirname(calcDir))));
 
+    // Add Folder offers the window's open folders first, with Browse… for any other folder.
+    const pick = stub(api, 'pickMany', (items: unknown) => (items as { path?: string }[]).filter(() => true));
+    const browse = stub(api, 'openFolders', () => [vscode.Uri.file(outside)]);
+    const alias = stub(api, 'inputBox', (o: unknown) => (o as { value: string }).value);
+    try {
+      const added = (await vscode.commands.executeCommand('kodeS.addFolder')) as string[];
+      // VS Code spells the drive letter in lower case; compare paths the way Windows does.
+      const key = (p: string) => path.resolve(p).toLowerCase();
+      const offered = (pick.calls[0][0] as { label: string; path?: string }[]).map((i) => (i.path ? key(i.path) : i.label));
+      assert.deepStrictEqual(offered, [key(workspace), '$(folder-opened) Browse for another folder…']);
+      assert.strictEqual(browse.calls.length, 1);
+      assert.strictEqual(added.length, 2);
+      assert.deepStrictEqual(Object.values(api.kodespace.current!.folders).map((f) => key(f.path)).sort(), [workspace, outside].map(key).sort());
+      // With every open folder already added, Add Folder goes straight to the folder dialog.
+      pick.calls.length = 0;
+      browse.calls.length = 0;
+      await vscode.commands.executeCommand('kodeS.addFolder');
+      assert.strictEqual(pick.calls.length, 0);
+      assert.strictEqual(browse.calls.length, 1);
+    } finally {
+      pick.restore();
+      browse.restore();
+      alias.restore();
+    }
+
     // Reopening the first brings back its folders, setup and storage.
     assert.strictEqual(await vscode.commands.executeCommand('kodeS.openKodespace', calcId), true);
     assert.strictEqual(api.kodespace.current!.name, 'calc');
