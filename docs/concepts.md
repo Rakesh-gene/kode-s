@@ -44,6 +44,8 @@ Agents have roles:
 | Repair diagnosis | `diagnoser` | Read-only |
 | Repair fix | The failing task's agent | Writes in that folder |
 
+A new kodespace starts with the `planner`, `coder` and `diagnoser`, each with a description and role instructions: how to plan the gap and write provable criteria, how to keep a change in scope and write the required tests, and how to find a failure's root cause and propose the smallest fix. The texts are in `src/core/defaultAgents.ts`. Each one has a step-by-step workflow, a quality bar and the mistakes to avoid. They are ordinary agent fields, so the user can edit them. Existing kodespaces keep the texts they have.
+
 The planner sees the list of agents with their descriptions and assigns one to each task. The user can change an assignment while reviewing the spec. Agent settings are part of what an approval binds: changing a task's agent, model or effort after approval requires approving again.
 
 Kode-S agents are different from the **subagents** a folder may define in `.claude/agents/`. Those are Claude's own helpers. They load from the folders (see below), and Claude may use them during a run.
@@ -61,6 +63,16 @@ Each folder can carry its own Claude configuration, and agents pick it up the sa
 | Skills, commands and subagents (`.claude/skills/`, `.claude/commands/`, `.claude/agents/`) | `api` and parents up to the repository root, **and** every other kodespace folder |
 
 So a frontend task can use a skill defined in the API folder. Each folder's `CLAUDE.md` and settings apply only to runs in that folder. The user's personal `~/.claude` configuration is not loaded (see [decisions.md](decisions.md), D2).
+
+Kode-S also tells each run, in its prompt, to use this configuration wherever it applies. It reads the folders' `CLAUDE.md`, skills and subagents, with each one's front matter `name` and `description`.
+
+| Run | What its prompt says |
+| --- | --- |
+| Planning | Each folder's skills and subagents with what they are for. Read a folder's `CLAUDE.md` before planning work in it, and plan the change its way. Name the skills and subagents that fit in the task instructions ("Follow the … skill", "Use the … subagent"). |
+| Task and repair fix | A **This folder's own Claude setup** section: follow `CLAUDE.md` (the task and Kode-S's rules win on a conflict, which goes into the HANDOFF), load the skills that cover the work, and delegate matching parts to the subagents with the Agent tool. |
+| Repair diagnosis | Use `CLAUDE.md` and the skills to find the cause. Subagents can't run read-only, so the fix instructions name the ones the fix should use. |
+
+The starting agents' instructions say the same.
 
 ## Credentials
 

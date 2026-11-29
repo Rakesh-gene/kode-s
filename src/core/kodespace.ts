@@ -1,6 +1,9 @@
 import * as path from 'node:path';
 import type { AgentProfile, Effort, Kodespace, Spec } from './types';
 import { EFFORTS } from './types';
+import { DEFAULT_AGENT_TEXT, type RoleAgent } from './defaultAgents';
+
+export { DEFAULT_AGENT_TEXT };
 
 export interface AgentDefaults {
   model: string;
@@ -9,14 +12,11 @@ export interface AgentDefaults {
 
 /** A new kodespace starts with the planner, coder and diagnoser agents (D5: same defaults for all three). */
 export function createKodespace(name: string, folderPaths: string[], defaults: AgentDefaults): Kodespace {
+  const agent = (role: RoleAgent): AgentProfile => ({ model: defaults.model, effort: defaults.effort, ...DEFAULT_AGENT_TEXT[role] });
   let ks: Kodespace = {
     name: name.trim() || 'kodespace',
     folders: {},
-    agents: {
-      planner: { model: defaults.model, effort: defaults.effort, description: 'Plans specs (read-only)' },
-      coder: { model: defaults.model, effort: defaults.effort, description: 'Implements tasks' },
-      diagnoser: { model: defaults.model, effort: defaults.effort, description: 'Diagnoses failing proof (read-only)' },
-    },
+    agents: { planner: agent('planner'), coder: agent('coder'), diagnoser: agent('diagnoser') },
   };
   for (const p of folderPaths) ks = addFolder(ks, p).kodespace;
   return ks;
@@ -36,7 +36,7 @@ export function suggestAlias(ks: Kodespace, folderPath: string): string {
 
 export function validateAlias(alias: string): string | undefined {
   if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(alias)) {
-    return 'Use 1–32 lowercase letters, digits, "-" or "_", starting with a letter or digit.';
+    return 'Use 1â€“32 lowercase letters, digits, "-" or "_", starting with a letter or digit.';
   }
   return undefined;
 }
@@ -69,7 +69,7 @@ export function removeFolder(ks: Kodespace, alias: string): Kodespace {
 
 export function validateAgentName(name: string): string | undefined {
   if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)) {
-    return 'Use 1–32 lowercase letters, digits, "-" or "_".';
+    return 'Use 1â€“32 lowercase letters, digits, "-" or "_".';
   }
   return undefined;
 }

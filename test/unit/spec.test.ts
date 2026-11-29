@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createKodespace, addFolder, upsertAgent } from '../../src/core/kodespace';
 import { approvalHash, extractJson, parseSpec, setupAdditions, validateSpec } from '../../src/core/spec';
-import { isRepeatedStrategy, parseDiagnosis, planningPrompt } from '../../src/core/prompts';
+import { diagnosisPrompt, fixPrompt, folderClaudeSection, isRepeatedStrategy, parseDiagnosis, planningPrompt, taskPrompt } from '../../src/core/prompts';
 import type { FolderSetup, Spec } from '../../src/core/types';
 import { CHANGE, crit } from './helpers';
 
@@ -128,11 +128,57 @@ describe('prompts', () => {
     const p = planningPrompt('Add a login page', ks2, s2, undefined, undefined, { web: { claudeMd: true, skills: ['ui-proof'], subagents: ['ui-proof-writer'] } });
     expect(p).toMatch(/### web:[\s\S]*NO command writes a test report/);
     expect(p).toMatch(/web[\\/]CLAUDE\.md first/);
-    expect(p).toMatch(/skills \(load with the Skill tool[^\n]*ui-proof/);
+    expect(p).toMatch(/skills \(load with the Skill tool[^\n]*\n {4}- ui-proof\n/);
+    expect(p).toMatch(/subagents \(in \.claude\/agents\/\) the implementing agent can delegate to:\n {4}- ui-proof-writer/);
+    expect(p).toMatch(/## Use each folder's own Claude setup/);
+    expect(p).toMatch(/name it in that task's instructions \("Follow the <name> skill/);
+    expect(p).toMatch(/"Use the <name> subagent to …"/);
     expect(p).toMatch(/prove that criterion with the existing test's exact ID and add no task for it/);
     expect(p).toMatch(/## Adding a proof command/);
     expect(p).toMatch(/Never leave a criterion without a proof/);
     expect(p).toMatch(/"setup": \[/);
+  });
+
+  it('the planning prompt has no folder-setup section when no folder has its own Claude setup', () => {
+    expect(planningPrompt('Add multiply', ks, setups)).not.toMatch(/own Claude setup/);
+  });
+
+  it("task, fix and diagnosis prompts tell the run to use the folder's CLAUDE.md, skills and subagents", () => {
+    const claude = {
+      claudeMd: true,
+      skills: ['api-tests'],
+      subagents: ['reviewer'],
+      skillInfo: [{ name: 'api-tests', description: 'How to write API integration tests here' }],
+      subagentInfo: [{ name: 'code-reviewer', description: 'Reviews a change against the house style' }],
+    };
+    const spec: Spec = {
+      title: 'Multiply', summary: 's', why: 'w'.repeat(60), change: 'add-multiply',
+      criteria: [{ id: 'C1', text: 'The calculator SHALL multiply.' }],
+      tasks: [{ id: 'T1', folder: 'app', agent: 'coder', title: 'Add multiply', instructions: 'Add it.' }],
+      proofs: [{ criterion: 'C1', folder: 'app', command: 'test', kind: 'integration', tests: ['multiplies'] }],
+    } as Spec;
+
+    const task = taskPrompt(spec, spec.tasks[0], ks, [], undefined, undefined, claude);
+    expect(task).toMatch(/## This folder's own Claude setup/);
+    expect(task).toMatch(/\*\*CLAUDE\.md\*\* is loaded into this session\. Follow it/);
+    expect(task).toMatch(/load it with the Skill tool and follow it[^\n]*\n {4}- api-tests: How to write API integration tests here/);
+    // The subagent is listed by the name Claude knows it by, with what it is for.
+    expect(task).toMatch(/delegate that part with the Agent tool, setting subagent_type to its name[^\n]*\n {4}- code-reviewer: Reviews a change/);
+
+    const fix = fixPrompt(spec, { diagnosis: 'd', strategy: 's', folder: 'app', instructions: 'i' }, 1, [], undefined, claude);
+    expect(fix).toMatch(/## This folder's own Claude setup[\s\S]*Agent tool/);
+
+    const diag = diagnosisPrompt(spec, [], [], [], undefined, claude);
+    expect(diag).toMatch(/## This folder's own Claude setup/);
+    expect(diag).toMatch(/you can't run them, but when one fits the fix[^\n]*\n {4}- code-reviewer/);
+    expect(diag).not.toMatch(/Agent tool/);
+
+    // Nothing to say when the folder has no Claude setup of its own.
+    expect(taskPrompt(spec, spec.tasks[0], ks, [], undefined, undefined, { claudeMd: false, skills: [], subagents: [] })).not.toMatch(/own Claude setup/);
+    expect(folderClaudeSection(undefined, 'write')).toBe('');
+    // Long descriptions are cut short.
+    const long = folderClaudeSection({ claudeMd: false, skills: ['x'], subagents: [], skillInfo: [{ name: 'x', description: 'a'.repeat(1000) }] }, 'write');
+    expect(long).toMatch(/- x: a{299}…/);
   });
 
   it('parses diagnoses and rejects repeated strategies', () => {

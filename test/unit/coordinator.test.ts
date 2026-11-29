@@ -229,7 +229,20 @@ describe('Planning against the code that exists', () => {
     const prompt = h.adapter.runs[0].prompt;
     expect(prompt).toMatch(/commands that can prove criteria[\s\S]*"test": `[^`]*run-tests\.js` → reports\/tests\.json/);
     expect(prompt).toMatch(/CLAUDE\.md first/);
-    expect(prompt).toMatch(/skills \([^\n]*app-proof/);
+    expect(prompt).toMatch(/skills \([^\n]*\n {4}- app-proof: how app proves things/);
+  });
+
+  it("each task run is told about its folder's own CLAUDE.md, skills and subagents", async () => {
+    const h = await planned([planScript(), implScript('correct')]);
+    await write(path.join(h.app, 'CLAUDE.md'), '# app\n');
+    await write(path.join(h.app, '.claude', 'skills', 'app-proof', 'SKILL.md'), '---\nname: app-proof\ndescription: how app proves things\n---\n');
+    await write(path.join(h.app, '.claude', 'agents', 'reviewer.md'), '---\nname: app-reviewer\ndescription: reviews app changes\n---\n');
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    const task = h.adapter.runs.find((r) => r.prompt.startsWith('Implement task'))!.prompt;
+    expect(task).toMatch(/## This folder's own Claude setup/);
+    expect(task).toMatch(/\n {4}- app-proof: how app proves things/);
+    expect(task).toMatch(/\n {4}- app-reviewer: reviews app changes/);
   });
 
   it('approving a spec saves the proof command it adds; the proof then runs it', async () => {

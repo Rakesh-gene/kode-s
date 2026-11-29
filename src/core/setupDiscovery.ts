@@ -516,6 +516,12 @@ async function safeReaddir(dir: string): Promise<string[]> {
 
 // ---- The folder's own Claude configuration ----
 
+/** A skill or subagent the folder defines: the name Claude knows it by and what it is for. */
+export interface ClaudeHelper {
+  name: string;
+  description: string;
+}
+
 export interface ClaudeConfig {
   hasConfig: boolean;
   claudeMd: boolean;
@@ -523,22 +529,54 @@ export interface ClaudeConfig {
   skills: string[];
   commands: string[];
   subagents: string[];
+  /** The skills with their descriptions (from SKILL.md front matter). */
+  skillInfo: ClaudeHelper[];
+  /** The subagents by the name Claude uses (front matter `name`, else the file name), with their descriptions. */
+  subagentInfo: ClaudeHelper[];
+}
+
+/** `name` and `description` from a Markdown file's YAML front matter (single-line values). */
+async function frontMatter(file: string): Promise<{ name?: string; description?: string }> {
+  let text: string;
+  try {
+    text = await fs.readFile(file, 'utf8');
+  } catch {
+    return {};
+  }
+  const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
+  const field = (k: string) => {
+    const v = new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(front)?.[1]?.trim();
+    return v ? v.replace(/^(['"])(.*)\1$/, '$2').trim() || undefined : undefined;
+  };
+  return { name: field('name'), description: field('description') };
 }
 
 /** Reads (never runs) what Claude would load from this folder: CLAUDE.md, .claude settings, skills, commands, subagents. */
 export async function discoverClaudeConfig(folder: string): Promise<ClaudeConfig> {
   const claudeDir = path.join(folder, '.claude');
-  const claudeMd = (await exists(path.join(folder, 'CLAUDE.md'))) || (await exists(path.join(folder, 'CLAUDE.local.md')));
+  const claudeMd =
+    (await exists(path.join(folder, 'CLAUDE.md'))) || (await exists(path.join(folder, 'CLAUDE.local.md'))) || (await exists(path.join(claudeDir, 'CLAUDE.md')));
   const settings = (await exists(path.join(claudeDir, 'settings.json'))) || (await exists(path.join(claudeDir, 'settings.local.json')));
 
   const skills: string[] = [];
   for (const entry of await safeReaddir(path.join(claudeDir, 'skills'))) {
     if (await exists(path.join(claudeDir, 'skills', entry, 'SKILL.md'))) skills.push(entry);
   }
+  skills.sort();
+  const skillInfo: ClaudeHelper[] = [];
+  for (const s of skills) {
+    const fm = await frontMatter(path.join(claudeDir, 'skills', s, 'SKILL.md'));
+    skillInfo.push({ name: fm.name ?? s, description: fm.description ?? '' });
+  }
   const commands = (await listMarkdown(path.join(claudeDir, 'commands'))).map((c) => `/${c}`);
   const subagents = await listMarkdown(path.join(claudeDir, 'agents'));
+  const subagentInfo: ClaudeHelper[] = [];
+  for (const a of subagents) {
+    const fm = await frontMatter(path.join(claudeDir, 'agents', ...a.split(':')) + '.md');
+    subagentInfo.push({ name: fm.name ?? a.split(':').pop()!, description: fm.description ?? '' });
+  }
   const hasConfig = claudeMd || settings || (await exists(claudeDir));
-  return { hasConfig, claudeMd, settings, skills: skills.sort(), commands, subagents };
+  return { hasConfig, claudeMd, settings, skills, commands, subagents, skillInfo, subagentInfo };
 }
 
 export interface ContextSizeItem {

@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CommandRunner } from '../../src/core/commandRunner';
 import { Coordinator } from '../../src/core/coordinator';
-import { addFolder, agentDeleteBlocker, createKodespace, deleteAgent, removeFolder, upsertAgent } from '../../src/core/kodespace';
+import { addFolder, agentDeleteBlocker, createKodespace, DEFAULT_AGENT_TEXT, deleteAgent, removeFolder, upsertAgent } from '../../src/core/kodespace';
 import { ProofChecker } from '../../src/core/proofChecker';
 import { Redactor } from '../../src/core/redact';
 import { discoverClaudeConfig, discoverSetup, setupState, validateSetup } from '../../src/core/setupDiscovery';
@@ -60,13 +60,20 @@ describe('SetupDiscovery', () => {
   it('lists the folder’s own .claude skills, commands and subagents', async () => {
     const dir = await tempDir();
     await write(path.join(dir, 'CLAUDE.md'), '# rules');
-    await write(path.join(dir, '.claude', 'skills', 'api-client', 'SKILL.md'), '---\nname: api-client\n---');
+    await write(path.join(dir, '.claude', 'skills', 'api-client', 'SKILL.md'), '---\nname: api-client\ndescription: "Calls the API through the generated client"\n---\nbody');
     await write(path.join(dir, '.claude', 'skills', 'not-a-skill', 'README.md'), '');
     await write(path.join(dir, '.claude', 'commands', 'release.md'), '');
     await write(path.join(dir, '.claude', 'commands', 'db', 'migrate.md'), '');
-    await write(path.join(dir, '.claude', 'agents', 'reviewer.md'), '');
+    await write(path.join(dir, '.claude', 'agents', 'reviewer.md'), '---\r\nname: code-reviewer\r\ndescription: Reviews changes\r\ntools: Read\r\n---\r\nYou review.');
+    await write(path.join(dir, '.claude', 'agents', 'plain.md'), 'No front matter.');
     const c = await discoverClaudeConfig(dir);
-    expect(c).toMatchObject({ hasConfig: true, claudeMd: true, skills: ['api-client'], commands: ['/db:migrate', '/release'], subagents: ['reviewer'] });
+    expect(c).toMatchObject({ hasConfig: true, claudeMd: true, skills: ['api-client'], commands: ['/db:migrate', '/release'], subagents: ['plain', 'reviewer'] });
+    expect(c.skillInfo).toEqual([{ name: 'api-client', description: 'Calls the API through the generated client' }]);
+    // A subagent is known by its front matter name; without one, by its file name.
+    expect(c.subagentInfo).toEqual([
+      { name: 'plain', description: '' },
+      { name: 'code-reviewer', description: 'Reviews changes' },
+    ]);
     expect((await discoverClaudeConfig(await tempDir())).hasConfig).toBe(false);
   });
 
@@ -101,6 +108,22 @@ describe('Kodespace and Store', () => {
     expect(Object.keys((await store.readKodespace())!.folders)).toHaveLength(1);
     // Adding the same folder twice keeps one alias.
     expect(addFolder(ks, ws).alias).toBe(Object.keys(ks.folders)[0]);
+  });
+
+  it('starts the planner, coder and diagnoser with a description and role instructions', () => {
+    const ks = createKodespace('k', [], defaults);
+    for (const role of ['planner', 'coder', 'diagnoser'] as const) {
+      const a = ks.agents[role];
+      expect(a).toMatchObject({ model: defaults.model, effort: defaults.effort, ...DEFAULT_AGENT_TEXT[role] });
+      expect(a.description!.length).toBeGreaterThan(40);
+      expect(a.instructions).toMatch(new RegExp(`^You are the ${role}\\.`));
+    }
+    // The read-only roles say they can't change files; the coder ends with the handoff the coordinator reads.
+    expect(ks.agents.planner.instructions).toMatch(/can not change files/);
+    expect(ks.agents.diagnoser.instructions).toMatch(/can not change files/);
+    expect(ks.agents.coder.instructions).toMatch(/HANDOFF/);
+    // upsertAgent keeps them unchanged (it trims, and they have no outer whitespace).
+    expect(upsertAgent(ks, 'coder', ks.agents.coder).agents.coder).toEqual(ks.agents.coder);
   });
 
   it('adds, edits and deletes agents; an agent used by a spec cannot be deleted', () => {

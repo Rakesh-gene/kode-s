@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.4
+
+- **The starting agents have real instructions.** A new kodespace's `planner`, `coder` and `diagnoser` now come with a meaningful description (which the planner reads when it assigns tasks) and detailed role instructions appended to their system prompt. Edit them like any agent. Existing kodespaces are not changed, because agent settings are part of what an approval binds.
+- **Runs use each folder's own CLAUDE.md, skills and subagents.**
+  - The planner now gets each skill and subagent with what it is for. It is told to plan the change the way the folder's CLAUDE.md says, and to name the skills and subagents that fit in the task instructions.
+  - Task and repair runs get a "This folder's own Claude setup" section: follow CLAUDE.md, load the skills that cover the work, and delegate matching parts to the folder's subagents.
+  - The diagnoser uses CLAUDE.md and the skills to find the cause, and names the subagents the fix should use.
+- The agent form's Instructions box is taller.
+
 ## 0.2.3
 
 - Fixed: **Add Agent** failed with "Cannot read properties of undefined (reading 'model')" when an agent was selected in the Agents view. It now always opens the New agent form.

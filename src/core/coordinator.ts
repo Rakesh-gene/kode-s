@@ -54,6 +54,17 @@ export function nothingToBuild(spec: Spec): string {
   return `Claude found nothing to build. ${/[.!?]$/.test(why) ? why : `${why}.`} Cancel the feature, or re-plan with feedback.`;
 }
 
+/** A folder's own CLAUDE.md, skills and subagents, for the prompts of runs in it (undefined if it can't be read). */
+async function folderClaudeConfig(folderPath: string | undefined): Promise<FolderConfigInfo | undefined> {
+  if (!folderPath) return undefined;
+  try {
+    const c = await discoverClaudeConfig(folderPath);
+    return { claudeMd: c.claudeMd, skills: c.skills, subagents: c.subagents, skillInfo: c.skillInfo, subagentInfo: c.subagentInfo };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface CoordinatorSettings {
   featureBudgetUsd: number;
   taskTimeoutMinutes: number;
@@ -237,14 +248,7 @@ export class Coordinator {
 
       const [firstAlias, ...rest] = Object.keys(ks.folders);
       const configs: Record<string, FolderConfigInfo | undefined> = {};
-      for (const [alias, folder] of Object.entries(ks.folders)) {
-        try {
-          const c = await discoverClaudeConfig(folder.path);
-          configs[alias] = { claudeMd: c.claudeMd, skills: c.skills, subagents: c.subagents };
-        } catch {
-          configs[alias] = undefined;
-        }
-      }
+      for (const [alias, folder] of Object.entries(ks.folders)) configs[alias] = await folderClaudeConfig(folder.path);
       // What exists today, built locally: the planner starts from it instead of exploring.
       this.status(id, 'Indexing the folders (project map and existing tests)');
       const { texts: contexts, inventories } = await this.folderContexts(ks, setups, Object.keys(ks.folders), PLANNING_BUDGET_CHARS);
@@ -433,6 +437,7 @@ export class Coordinator {
         this.status(id, `Task ${task.id} in ${task.folder}: ${task.title}`);
 
         const base = { kind: 'task' as RunKind, taskId: task.id, folderAlias: task.folder, otherAliases: others, agentName: task.agent, mode: 'write' as const, ks, setups };
+        const claude = await folderClaudeConfig(ks.folders[task.folder]?.path);
         // The task's folder map, with the planner's files for this task first.
         const folderContext = resumeSessionId
           ? undefined
@@ -441,7 +446,7 @@ export class Coordinator {
           ...base,
           prompt: resumeSessionId
             ? 'Your previous run on this task was interrupted. Continue where you stopped and complete the task. End with a HANDOFF: line.'
-            : taskPrompt(spec, task, ks, handoffs, undefined, folderContext),
+            : taskPrompt(spec, task, ks, handoffs, undefined, folderContext, claude),
           resumeSessionId,
         });
         if (resumeSessionId && result.status === 'failed' && !result.finalMessage) {
@@ -449,7 +454,7 @@ export class Coordinator {
           const fresh = (await this.folderContexts(ks, setups, [task.folder], TASK_BUDGET_CHARS, { [task.folder]: (task.files ?? []).map((x) => x.path) })).texts[task.folder];
           result = await this.runAgent(busy, f, {
             ...base,
-            prompt: taskPrompt(spec, task, ks, handoffs, 'An earlier attempt at this task was interrupted and may have left partial changes. Inspect the folder and complete the work.', fresh),
+            prompt: taskPrompt(spec, task, ks, handoffs, 'An earlier attempt at this task was interrupted and may have left partial changes. Inspect the folder and complete the work.', fresh, claude),
           });
         }
         if (result.status !== 'completed') throw this.runStop(result, `Task ${task.id}`);
@@ -878,7 +883,7 @@ export class Coordinator {
       folderAlias: failingAlias,
       otherAliases: Object.keys(ks.folders).filter((a) => a !== failingAlias),
       agentName: 'diagnoser',
-      prompt: diagnosisPrompt(spec, record.verify, record.proofs, f.repairs, user.note),
+      prompt: diagnosisPrompt(spec, record.verify, record.proofs, f.repairs, user.note, await folderClaudeConfig(ks.folders[failingAlias]?.path)),
       mode: 'read-only',
       ks,
       setups,
@@ -917,7 +922,7 @@ export class Coordinator {
       folderAlias: d.folder,
       otherAliases: Object.keys(ks.folders).filter((a) => a !== d.folder),
       agentName,
-      prompt: fixPrompt(spec, d, cycle, failures, user.note),
+      prompt: fixPrompt(spec, d, cycle, failures, user.note, await folderClaudeConfig(ks.folders[d.folder]?.path)),
       mode: 'write',
       ks,
       setups,

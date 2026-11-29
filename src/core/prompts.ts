@@ -11,11 +11,62 @@ export const KODE_S_ROLE = [
   'If you are unsure what the user wants, ask with the AskUserQuestion tool rather than guessing.',
 ].join('\n');
 
-/** What the planner learns about a folder's own Claude configuration (from discovery). */
+/** What a run learns about a folder's own Claude configuration (from discovery). */
 export interface FolderConfigInfo {
   claudeMd: boolean;
   skills: string[];
   subagents: string[];
+  /** Skills and subagents with what each is for, when discovery read them. */
+  skillInfo?: { name: string; description: string }[];
+  subagentInfo?: { name: string; description: string }[];
+}
+
+const MAX_HELPER_DESCRIPTION = 300;
+
+/** One "- name: what it is for" line per skill or subagent, indented under a list item. */
+function helperLines(names: string[], info: { name: string; description: string }[] | undefined, indent = '    '): string {
+  const items = info?.length ? info : names.map((name) => ({ name, description: '' }));
+  return items
+    .map((h) => {
+      const d = h.description.replace(/\s+/g, ' ').trim();
+      return `${indent}- ${h.name}${d ? `: ${d.length > MAX_HELPER_DESCRIPTION ? `${d.slice(0, MAX_HELPER_DESCRIPTION - 1)}…` : d}` : ''}`;
+    })
+    .join('\n');
+}
+
+/**
+ * How a task, fix or diagnosis run should use its folder's own CLAUDE.md, skills and subagents.
+ * The run's working folder is this folder, so Claude has loaded its CLAUDE.md and can load its
+ * skills and (when it may write) run its subagents. Empty when the folder defines none.
+ */
+export function folderClaudeSection(cfg: FolderConfigInfo | undefined, mode: 'write' | 'read-only'): string {
+  if (!cfg || (!cfg.claudeMd && !cfg.skills.length && !cfg.subagents.length)) return '';
+  const lines = [
+    "## This folder's own Claude setup",
+    "The people who maintain this folder set these up for work like yours. Use them wherever they apply: they take priority over your general habits.",
+  ];
+  if (cfg.claudeMd) {
+    lines.push(
+      mode === 'write'
+        ? "- **CLAUDE.md** is loaded into this session. Follow it: its build and test commands, code style, architecture, and anything it says not to do. If it conflicts with this task or with Kode-S's rules (edit only this folder, use the required test names), follow the task and mention the conflict in your HANDOFF."
+        : "- **CLAUDE.md** is loaded into this session. Use what it says about how the folder is built, how its tests run and are named, and its conventions when you look for the cause, and keep your fix instructions consistent with it.",
+    );
+  }
+  if (cfg.skills.length) {
+    lines.push(
+      `- **Skills**: before you ${mode === 'write' ? 'do work a skill covers' : 'investigate an area a skill covers'}, load it with the Skill tool and follow it.${mode === 'write' ? ' A skill that describes how to write tests, run the app or follow a pattern here applies to your task.' : ''}`,
+      helperLines(cfg.skills, cfg.skillInfo),
+    );
+  }
+  if (cfg.subagents.length) {
+    lines.push(
+      mode === 'write'
+        ? '- **Subagents**: when part of the work matches what one is for (a review, writing tests, a specialised area), delegate that part with the Agent tool, setting subagent_type to its name. Give it the context it needs (the task, the files, the required test names), check what it returns, and correct anything that is wrong: you stay responsible for the result. It works under the same rules as you.'
+        : "- **Subagents**: you can't run them, but when one fits the fix (a test specialist, a reviewer, an area expert), tell the implementer in your instructions to use it by name.",
+      helperLines(cfg.subagents, cfg.subagentInfo),
+    );
+  }
+  return lines.join('\n');
 }
 
 function describeFolders(
@@ -43,8 +94,8 @@ function describeFolders(
       }
       const cfg = configs[alias];
       if (cfg?.claudeMd) lines.push(`- read ${f.path}${f.path.endsWith('\\') || f.path.endsWith('/') ? '' : '/'}CLAUDE.md first: it describes the folder's conventions and how it proves behaviour`);
-      if (cfg?.skills.length) lines.push(`- skills (load with the Skill tool, or read .claude/skills/<name>/SKILL.md): ${cfg.skills.join(', ')}`);
-      if (cfg?.subagents.length) lines.push(`- subagents its implementing agent can use: ${cfg.subagents.join(', ')}`);
+      if (cfg?.skills.length) lines.push(`- skills (load with the Skill tool, or read .claude/skills/<name>/SKILL.md):\n${helperLines(cfg.skills, cfg.skillInfo)}`);
+      if (cfg?.subagents.length) lines.push(`- subagents (in .claude/agents/) the implementing agent can delegate to:\n${helperLines(cfg.subagents, cfg.subagentInfo)}`);
       if (contexts[alias]) lines.push('', contexts[alias]!);
       return lines.join('\n');
     })
@@ -115,7 +166,18 @@ ${
 - When behaviour the feature relies on already exists and an existing test already covers it, prove that criterion with the existing test's exact ID and add no task for it.
 - For each task, list in "files" the files the implementing agent will change or create (paths relative to the task folder, with line ranges when you know them, and "new": true for files it creates), plus at most three existing files to read for patterns to follow. Keep it to what the task needs: usually no more than 8 entries. Do not list CLAUDE.md or .claude/ files (they load automatically) or files in other folders (the task can only edit its own folder; describe what it needs from another folder, such as an endpoint's shape, in the instructions). Estimate each task's "size".
 
-## The spec follows OpenSpec
+${
+  Object.values(configs).some((c) => c && (c.claudeMd || c.skills.length || c.subagents.length))
+    ? `## Use each folder's own Claude setup
+Some folders above have their own CLAUDE.md, skills or subagents. Their maintainers set them up for exactly this kind of work, so use them wherever they apply:
+- Read a folder's CLAUDE.md before you plan work in it (only the working folder's is loaded automatically). Its rules about structure, conventions and testing shape the tasks and the proofs: plan the change the way that folder says changes are made there.
+- When a skill covers part of a task (how to add an endpoint, write a UI test, run a migration), read it while planning so the plan agrees with it, and name it in that task's instructions ("Follow the <name> skill to …").
+- When a subagent fits part of a task (a reviewer, a test writer, an expert for an area), say so in that task's instructions ("Use the <name> subagent to …"). You can't run subagents yourself; the implementing agent can.
+- Do not copy CLAUDE.md or skill contents into the spec. The implementing agent loads them itself.
+
+`
+    : ''
+}## The spec follows OpenSpec
 Kode-S writes every spec as an OpenSpec change (proposal, tasks and delta specs), so write it that way:
 - "change": the change name in kebab-case, starting with a verb ("add-…", "update-…", "fix-…", "remove-…").
 - "why": why the change is needed, 50 to 1000 characters.
@@ -164,8 +226,10 @@ export function taskPrompt(
   handoffs: { taskId: string; folder: string; handoff: string }[],
   resumeNote?: string,
   folderContext?: string,
+  claude?: FolderConfigInfo,
 ): string {
   const proofs = spec.proofs.filter((p) => p.folder === task.folder);
+  const claudeSection = folderClaudeSection(claude, 'write');
   const start = (task.files ?? []).map((f) => `- ${f.path}${f.lines ? ` (lines ${f.lines})` : ''}${f.new ? ' (new file)' : ''}${f.why ? `: ${f.why}` : ''}`);
   return `${resumeNote ? `${resumeNote}\n\n` : ''}Implement task ${task.id} of the approved spec "${spec.title}" in folder "${task.folder}" (${ks.folders[task.folder]?.path}).
 
@@ -180,7 +244,7 @@ The planner chose these files for this task: the files to change or create, and 
 ${start.join('\n')}
 `
     : ''
-}${folderContext ? `\n${folderContext}\n` : ''}
+}${claudeSection ? `\n${claudeSection}\n` : ''}${folderContext ? `\n${folderContext}\n` : ''}
 ## Acceptance criteria of the whole feature
 ${spec.criteria.map((c) => `- ${c.id}: ${c.text}${scenarioLines(c)}`).join('\n')}
 
@@ -219,11 +283,19 @@ const REPAIR_SCOPE = [
   'Keep every test that passes now passing. Do not weaken, skip, rename or delete the required tests.',
 ].join('\n');
 
-export function diagnosisPrompt(spec: Spec, verify: CommandOutcome[], proofs: ProofResult[], previous: RepairAttempt[], note?: string): string {
+export function diagnosisPrompt(
+  spec: Spec,
+  verify: CommandOutcome[],
+  proofs: ProofResult[],
+  previous: RepairAttempt[],
+  note?: string,
+  claude?: FolderConfigInfo,
+): string {
   const failedVerify = verify.filter((v) => !v.passed);
   const failedProofs = proofs.filter((p) => !p.passed);
+  const claudeSection = folderClaudeSection(claude, 'read-only');
   return `Proof failed for the feature "${spec.title}". Diagnose the cause read-only. Do not change files.
-${note ? `\n## What the user says about this failure\n${note}\n` : ''}
+${note ? `\n## What the user says about this failure\n${note}\n` : ''}${claudeSection ? `\n${claudeSection}\n` : ''}
 ## Failures to fix (only these)
 ${failureList(verify, proofs).map((l) => `- ${l}`).join('\n') || '- none reported'}
 
@@ -267,12 +339,13 @@ export function parseDiagnosis(text: string): Diagnosis {
   return d;
 }
 
-export function fixPrompt(spec: Spec, d: Diagnosis, cycle: number, failures: string[] = [], note?: string): string {
+export function fixPrompt(spec: Spec, d: Diagnosis, cycle: number, failures: string[] = [], note?: string, claude?: FolderConfigInfo): string {
+  const claudeSection = folderClaudeSection(claude, 'write');
   return `Repair ${cycle} for the feature "${spec.title}" in folder "${d.folder}". The feature is already implemented; only these failures remain.
 
 ## Failures to fix (only these)
 ${failures.map((l) => `- ${l}`).join('\n') || '- see the diagnosis'}
-${note ? `\n## What the user says\n${note}\n` : ''}
+${note ? `\n## What the user says\n${note}\n` : ''}${claudeSection ? `\n${claudeSection}\n` : ''}
 ## Diagnosis
 ${d.diagnosis}
 

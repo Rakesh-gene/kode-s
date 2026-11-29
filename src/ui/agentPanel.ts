@@ -179,6 +179,7 @@ export function html(webview: vscode.Webview, n: string): string {
   .help { font-size: .88em; opacity: .75; margin-top: 2px; } .err { color: var(--vscode-errorForeground); font-size: .9em; margin-top: 2px; }
   input, select, textarea { width: 100%; box-sizing: border-box; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); font: inherit; padding: 5px; }
   textarea { min-height: 7em; resize: vertical; }
+  #instructions { min-height: 24em; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .row { display: flex; gap: 8px; margin-top: 18px; align-items: center; }
   .modelrow { display: flex; gap: 6px; } .modelrow select { flex: 1; }
