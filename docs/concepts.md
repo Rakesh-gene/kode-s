@@ -125,6 +125,21 @@ A feature can also be:
 - **blocked**: it can't proceed without the user, for example because of a missing command, a denied permission or an exhausted budget.
 - **cancelled**.
 - **stale**: it passed, but its source or spec changed afterwards.
+- **implemented**: every task is done, but the feature was implemented **without proof**, so nothing was verified (see below).
+
+### Without proof
+
+A feature can be implemented without proof, for example while a folder has no build or test commands yet. The user chooses it with **Without proof** when describing the feature (it starts checked when a kodespace folder is not set up), or with **Continue without proof** on a feature that is waiting for approval or has stopped, including one whose planning stopped because folders are not set up.
+
+| | With proof (default) | Without proof |
+| --- | --- | --- |
+| Folder setup | Every folder must be set up before planning | Not needed |
+| Spec | Every criterion has a proof | `proofs` is empty and there is no `setup`; proofs the planner writes anyway are dropped |
+| Commands Kode-S runs | Dependency check, `verify` commands, proof commands | None |
+| Prompts | Name the exact tests that must pass | Write tests the way the folder does where it has tests, check the work yourself, and say in the HANDOFF what was not checked |
+| Ends as | **passed** (or **failed**, with repair) | **implemented**, with no repair or Fix |
+
+Turning proof off removes the approval and drops the spec's proofs and added commands; the choice is part of what an approval binds. **Add proof** on an implemented feature turns proof back on and re-plans: every folder must be set up first, the tasks already done keep their IDs (so they are not run again), and the planner adds the proofs and any tasks for tests that are still missing. Then the feature is approved, implemented and proven as usual.
 
 ## Spec
 
@@ -138,7 +153,7 @@ The plan Claude produces and the user approves:
 | `proofs` | For each criterion: the folder's test command, the proof **kind** (`integration` or `ui`), and the exact test IDs that must pass |
 | `setup` (optional) | Proof commands to **add** to folder setups, each with its report and the reason it is needed. Used when a folder has a test runner (or a task creates one) but no declared command with a report. |
 
-Rules:
+Rules (for a feature with proof; [without proof](#without-proof), `proofs` is empty and there is no `setup`):
 
 - Every criterion has at least one proof.
 - Every proof says how it proves the criterion: `integration` for behaviour checked through code (functions, APIs, services, data, CLIs), or `ui` for UI automation of what a user sees and clicks (for example Playwright).
@@ -161,7 +176,7 @@ Both go into the planning prompt, so the planner reads only the files it needs t
 - Every task file exists unless marked `new`.
 - A proof in a folder that no task changes names a test that exists there today. If it can't be approved (an unknown command, a criterion without proof, a missing test ID, no JSON), the problems are sent back to the planner in the same session, up to two times, before the feature is blocked with the reasons. A spec with no tasks is not sent back: it is the planner's answer that nothing needs to change (the request is already met, or the user declined the work), so the feature stops at once with "Claude found nothing to build" and the planner's summary, and the user cancels it or re-plans.
 
-**Approval** first saves any commands the spec adds to the folder setups (they are listed on the approval card and in the spec sheet), then records a hash of the spec, the folder setups and the settings of the agents the spec uses. If any of them changes, implementation stops and the spec needs approval again. Folder `.claude/` files are source and are not part of the hash.
+**Approval** first saves any commands the spec adds to the folder setups (they are listed on the approval card and in the spec sheet), then records a hash of the spec, the folder setups, the settings of the agents the spec uses, and whether the feature is implemented without proof. If any of them changes, implementation stops and the spec needs approval again. Folder `.claude/` files are source and are not part of the hash.
 
 ## Task run
 

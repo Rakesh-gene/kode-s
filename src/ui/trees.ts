@@ -138,7 +138,7 @@ export class FoldersTree extends Tree implements vscode.Disposable {
       n.children = async () => {
         const kids: Node[] = [];
         if (state !== 'ready') {
-          const s = leaf(state === 'no-report' ? 'Add a test report…' : 'Set up commands…', 'needed before planning', 'gear');
+          const s = leaf(state === 'no-report' ? 'Add a test report…' : 'Set up commands…', 'needed for proof', 'gear');
           s.id = `setup:${alias}`;
           s.command = { command: 'kodeS.setUpFolder', title: 'Set Up Folder', arguments: [alias] };
           kids.push(s);
@@ -282,6 +282,7 @@ export const STATUS_ICON: Record<FeatureStatus, string> = {
   verifying: 'beaker',
   repairing: 'tools',
   passed: 'pass-filled',
+  implemented: 'check-all',
   failed: 'error',
   blocked: 'debug-pause',
   cancelled: 'circle-slash',
@@ -296,6 +297,7 @@ export const STATUS_TEXT: Record<FeatureStatus, string> = {
   verifying: 'verifying',
   repairing: 'repairing',
   passed: 'passed',
+  implemented: 'implemented, not proven',
   failed: 'failed',
   blocked: 'blocked',
   cancelled: 'cancelled',
@@ -319,7 +321,7 @@ export class FeaturesTree extends Tree {
     const groups: [string, FeatureStatus[]][] = [
       ['Active', ['planning', 'approved', 'implementing', 'verifying', 'repairing']],
       ['Needs you', ['awaiting-approval', 'blocked', 'failed', 'stale']],
-      ['Done', ['passed', 'cancelled']],
+      ['Done', ['passed', 'implemented', 'cancelled']],
     ];
     const out: Node[] = [];
     for (const [label, statuses] of groups) {
@@ -338,9 +340,10 @@ export class FeaturesTree extends Tree {
     const { spec } = await this.co.readSpec(f.id);
     const n: Node = new vscode.TreeItem(spec?.title || f.description.split('\n')[0].slice(0, 60), vscode.TreeItemCollapsibleState.Collapsed);
     n.id = `feature:${f.id}:${f.status}`;
-    n.description = `${progressText(f, spec)} · $${f.costUsd.toFixed(2)}`;
+    const unproven = f.skipProof && f.status !== 'implemented' ? ' · without proof' : '';
+    n.description = `${progressText(f, spec)}${unproven} · $${f.costUsd.toFixed(2)}`;
     n.iconPath = new vscode.ThemeIcon(STATUS_ICON[f.status]);
-    n.tooltip = new vscode.MarkdownString(`**${STATUS_TEXT[f.status]}**${f.reason ? `\n\n${f.reason}` : ''}\n\n${f.description}`);
+    n.tooltip = new vscode.MarkdownString(`**${STATUS_TEXT[f.status]}**${f.skipProof ? ' (without proof: Kode-S runs no build or tests)' : ''}${f.reason ? `\n\n${f.reason}` : ''}\n\n${f.description}`);
     // `-fixable` shows Fix only where it can run (an approved feature whose last proof failed).
     n.contextValue = `feature-${f.status}${(await this.co.canFix(f.id)) ? '-fixable' : ''}`;
     n.command = { command: 'kodeS.openFeature', title: 'Open Feature', arguments: [f.id] };

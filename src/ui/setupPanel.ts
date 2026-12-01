@@ -294,7 +294,7 @@ export function html(webview: vscode.Webview, n: string, alias: string): string 
 </style></head><body>
 <h1>Set up <span id="alias"></span></h1>
 <div class="muted" id="folder"></div>
-<div class="banner">At least one test command must write a <b>test report</b> before planning. Kode-S proves each acceptance criterion by reading the report, not console text: <b>integration tests</b> (JUnit XML from pytest, Maven/Gradle, Go, Rust, PHPUnit, CTest, Swift and more; Vitest/Jest, Mocha, RSpec or Dart JSON; TRX) for behaviour checked through code, and <b>UI automation</b> (Playwright JSON, Cypress JUnit) for behaviour a user sees and clicks. A report path can be a folder of XML files. Nothing runs until you click <b>Try commands</b>.</div>
+<div class="banner">At least one test command must write a <b>test report</b> for Kode-S to prove features here (a feature can also be implemented without proof). Kode-S proves each acceptance criterion by reading the report, not console text: <b>integration tests</b> (JUnit XML from pytest, Maven/Gradle, Go, Rust, PHPUnit, CTest, Swift and more; Vitest/Jest, Mocha, RSpec or Dart JSON; TRX) for behaviour checked through code, and <b>UI automation</b> (Playwright JSON, Cypress JUnit) for behaviour a user sees and clicks. A report path can be a folder of XML files. Nothing runs until you click <b>Try commands</b>.</div>
 <div id="notes"></div>
 <div id="claude" class="muted"></div>
 <h2>Commands</h2>

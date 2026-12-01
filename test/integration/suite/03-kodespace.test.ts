@@ -60,7 +60,7 @@ describe('M2: kodespace, agents, folder setup', () => {
     assert.match(String(roots[0].description), /✗ not set up · \.claude/);
     // Under the folder: the setup step (until ready), its Claude configuration, then its files as the Explorer lists them.
     const kids = await labels(api, 'folders', roots[0]);
-    assert.deepStrictEqual(kids, ['Set up commands… — needed before planning', 'Claude configuration — 1 skill', '.claude', 'CLAUDE.md', 'package.json', 'run-tests.js']);
+    assert.deepStrictEqual(kids, ['Set up commands… — needed for proof', 'Claude configuration — 1 skill', '.claude', 'CLAUDE.md', 'package.json', 'run-tests.js']);
     const config = (await api.trees.folders.getChildren(roots[0]))[1];
     assert.deepStrictEqual(await labels(api, 'folders', config), ['math-style — skill']);
   });
@@ -76,7 +76,7 @@ describe('M2: kodespace, agents, folder setup', () => {
     try {
       const root = (await api.trees.folders.getChildren()).find((n) => String(n.label) === 'outside')!;
       // .git is hidden by VS Code's default files.exclude, like in the Explorer.
-      assert.deepStrictEqual(await labels(api, 'folders', root), ['Set up commands… — needed before planning', 'src', 'keep.txt']);
+      assert.deepStrictEqual(await labels(api, 'folders', root), ['Set up commands… — needed for proof', 'src', 'keep.txt']);
       const src = (await api.trees.folders.getChildren(root)).find((n) => String(n.label) === 'src')!;
       assert.strictEqual(src.contextValue, 'dir');
       const [app] = (await api.trees.folders.getChildren(src)) as (vscode.TreeItem & { label?: unknown })[];

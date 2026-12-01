@@ -628,3 +628,124 @@ describe('M7: verify, repair, result', () => {
     }
   });
 });
+
+describe('without proof', () => {
+  /** A harness whose folder has no commands set up. */
+  async function unsetUp(scripts: Script[]) {
+    const h = await harness(scripts);
+    await fs.rm(h.store.setupFile('app'), { force: true });
+    return h;
+  }
+  const exists = (p: string) => fs.stat(p).then(() => true, () => false);
+
+  it('a folder without commands blocks planning, with continuing without proof as the way on', async () => {
+    const h = await unsetUp([planScript()]);
+    await h.co.plan(h.f.id);
+    let f = await status(h.co, h.f.id);
+    expect(f.status).toBe('blocked');
+    expect(f.reason).toMatch(/^Set up these folders before planning: app\. Or continue without proof/);
+    expect(h.adapter.runs).toHaveLength(0);
+
+    // No spec yet, so the caller plans next.
+    expect(await h.co.withoutProof(h.f.id)).toBe('plan');
+    f = await status(h.co, h.f.id);
+    expect(f.skipProof).toBe(true);
+    await h.co.plan(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('awaiting-approval');
+  });
+
+  it('plans, implements and ends as implemented, running no build, tests or dependency check', async () => {
+    const h = await unsetUp([planScript(), implScript('wrong')]);
+    const f0 = await h.co.createFeature('Add multiply without proof', undefined, { skipProof: true });
+    await h.co.plan(f0.id);
+    let f = await status(h.co, f0.id);
+    expect(f.status).toBe('awaiting-approval');
+    // The planner was told there is no proof; proofs it wrote anyway are dropped, not sent back.
+    const planPrompt = h.adapter.runs[0].prompt;
+    expect(planPrompt).toMatch(/## This feature is implemented without proof/);
+    expect(planPrompt).not.toMatch(/## How the feature will be proven|## Adding a proof command|not set up/);
+    expect(h.adapter.runs[0].role).toMatch(/implemented without proof/);
+    const spec = (await h.co.readSpec(f0.id)).spec!;
+    expect(spec.proofs).toEqual([]);
+    expect(spec.setup).toBeUndefined();
+
+    await h.co.approve(f0.id);
+    await h.co.implement(f0.id);
+    f = await status(h.co, f0.id);
+    expect(f.status).toBe('implemented');
+    expect(f.proof).toBeUndefined();
+    // Two runs (plan and the task), and no command ran: the test runner never wrote its report.
+    expect(h.adapter.runs.map((r) => r.agent.name)).toEqual(['planner', 'coder']);
+    expect(await exists(path.join(h.app, 'reports', 'tests.json'))).toBe(false);
+    const task = h.adapter.runs[1];
+    expect(task.prompt).toMatch(/## Tests \(this feature is implemented without proof\)/);
+    expect(task.prompt).not.toMatch(/Tests that must exist and pass/);
+    expect(task.role).toMatch(/Kode-S runs no build or tests for it and verifies nothing/);
+  });
+
+  it('turning proof off drops the spec\'s proofs and asks for approval again; the approval binds the choice', async () => {
+    const h = await planned([planScript(), implScript('wrong')]);
+    await h.co.approve(h.f.id);
+    expect(await h.co.withoutProof(h.f.id)).toBe('ready');
+    let f = await status(h.co, h.f.id);
+    expect(f).toMatchObject({ status: 'awaiting-approval', skipProof: true });
+    expect(f.approval).toBeUndefined();
+    expect((await h.co.readSpec(h.f.id)).spec!.proofs).toEqual([]);
+
+    // Implementing needs the new approval; with it, the wrong implementation is not caught.
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('awaiting-approval');
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    f = await status(h.co, h.f.id);
+    expect(f.status).toBe('implemented');
+    // Switching again does nothing to an implemented feature.
+    await expect(h.co.withoutProof(h.f.id)).rejects.toThrow(/already implemented without proof/);
+    expect((await status(h.co, h.f.id)).status).toBe('implemented');
+  });
+
+  it('a passed feature is proven and keeps its proof', async () => {
+    const h = await planned([planScript(), implScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    await expect(h.co.withoutProof(h.f.id)).rejects.toThrow(/already proven/);
+    expect((await status(h.co, h.f.id)).skipProof).toBeUndefined();
+  });
+
+  it('Add proof turns proof on and re-plans; tasks already done are kept and not run again', async () => {
+    const withTest: Spec = { ...SPEC, tasks: [...SPEC.tasks, { id: 'T2', folder: 'app', agent: 'coder', title: 'Fix and test multiply', instructions: 'Make the test pass.' }] };
+    const h = await harness([planScript(), implScript('wrong'), planScript(withTest), implScript('correct')]);
+    const f0 = await h.co.createFeature('Add multiply', undefined, { skipProof: true });
+    await h.co.plan(f0.id);
+    await h.co.approve(f0.id);
+    await h.co.implement(f0.id);
+    expect((await status(h.co, f0.id)).status).toBe('implemented');
+
+    await h.co.addProof(f0.id);
+    let f = await status(h.co, f0.id);
+    expect(f.skipProof).toBe(false);
+    expect(f.status).toBe('awaiting-approval');
+    const replan = h.adapter.runs[2].prompt;
+    expect(replan).toMatch(/Prove this feature now/);
+    expect(replan).toMatch(/Tasks T1 are already implemented\. Keep them in the spec unchanged, with the same IDs/);
+    expect(replan).toMatch(/## How the feature will be proven/);
+
+    await h.co.approve(f0.id);
+    await h.co.implement(f0.id);
+    f = await status(h.co, f0.id);
+    expect(f.status).toBe('passed');
+    // T1 was not run again: only T2 ran after the re-plan.
+    expect(h.adapter.runs.map((r) => r.prompt.match(/^Implement task (T\d)/)?.[1]).filter(Boolean)).toEqual(['T1', 'T2']);
+  });
+
+  it('Add proof needs every folder set up and changes nothing until then', async () => {
+    const h = await unsetUp([planScript(), implScript('wrong')]);
+    await h.co.plan(h.f.id);
+    await h.co.withoutProof(h.f.id);
+    await h.co.plan(h.f.id);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    await expect(h.co.addProof(h.f.id)).rejects.toThrow(/Set up these folders before adding proof: app/);
+    expect(await status(h.co, h.f.id)).toMatchObject({ status: 'implemented', skipProof: true });
+  });
+});

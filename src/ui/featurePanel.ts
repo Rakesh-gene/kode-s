@@ -24,7 +24,9 @@ type InMsg =
   | { type: 'exportOpenSpec' }
   | { type: 'raiseBudget' }
   | { type: 'fix' }
-  | { type: 'send'; text: string; budgetUsd?: number }
+  | { type: 'withoutProof' }
+  | { type: 'addProof' }
+  | { type: 'send'; text: string; budgetUsd?: number; withoutProof?: boolean }
   | { type: 'decide'; requestId: string; decision: Decision }
   | { type: 'previewDiff'; requestId: string }
   | { type: 'setAgent'; taskId: string; agent: string }
@@ -67,12 +69,15 @@ function validate(m: unknown): InMsg | undefined {
     case 'exportOpenSpec':
     case 'raiseBudget':
     case 'fix':
+    case 'withoutProof':
+    case 'addProof':
       return { type: o.type };
     case 'send': {
       if (!str(o.text, 20000)) return undefined;
       const budget = o.budgetUsd === undefined || o.budgetUsd === null || o.budgetUsd === '' ? undefined : Number(o.budgetUsd);
       if (budget !== undefined && !(budget > 0 && budget < 100000)) return undefined;
-      return { type: 'send', text: o.text, budgetUsd: budget };
+      if (o.withoutProof !== undefined && typeof o.withoutProof !== 'boolean') return undefined;
+      return { type: 'send', text: o.text, budgetUsd: budget, ...(o.withoutProof ? { withoutProof: true } : {}) };
     }
     case 'decide': {
       const decision = validDecision(o.decision);
@@ -91,7 +96,11 @@ function validate(m: unknown): InMsg | undefined {
 
 export interface FeatureActions {
   /** Creates a feature from the chat's first message and starts planning. Returns its id. */
-  create(description: string, budgetUsd?: number): Promise<string | undefined>;
+  create(description: string, budgetUsd?: number, opts?: { withoutProof?: boolean }): Promise<string | undefined>;
+  /** Implement without proof from now on (no commands needed; nothing is verified). */
+  withoutProof(id: string): Promise<void>;
+  /** Turn proof back on for a feature implemented without it, and re-plan. */
+  addProof(id: string): Promise<void>;
   approve(id: string): Promise<void>;
   implement(id: string): Promise<void>;
   cancel(id: string): Promise<void>;
@@ -115,6 +124,8 @@ export interface PanelDeps {
   reportsRoot: vscode.Uri;
   readActivity: (featureId: string) => Promise<ActivityEntry[]>;
   defaultBudgetUsd: () => number;
+  /** Kodespace folders with no commands set up, which can't be proven (the draft suggests Without proof). */
+  foldersNotSetUp?: () => Promise<string[]>;
 }
 
 /** What the message box at the bottom of the chat does in the feature's current state. */
@@ -129,6 +140,9 @@ export function composerFor(f: Feature | undefined, busy: boolean, canFix: boole
   }
   if (f.status === 'blocked' || f.status === 'failed' || f.status === 'cancelled') {
     return { mode: 'feedback', placeholder: 'Describe what should change, and Claude re-plans (the approval is removed). Or use Continue above.', button: 'Re-plan' };
+  }
+  if (f.status === 'implemented') {
+    return { mode: 'feedback', placeholder: 'Describe what should change, and Claude re-plans (the approval is removed). Or use Add proof above.', button: 'Re-plan' };
   }
   return { mode: 'disabled', placeholder: f.status === 'approved' ? 'Approved. Click Implement to start the work.' : 'Nothing to send in this state.', button: 'Send' };
 }
@@ -218,7 +232,11 @@ export class FeaturePanel {
     panel.webview.html = html(panel.webview, n);
     panel.onDidDispose(() => this.dispose(), null, this.disposables);
     panel.webview.onDidReceiveMessage((m) => void this.receive(m), null, this.disposables);
-    this.disposables.push({ dispose: deps.co.requestsChanged.on(() => void this.refresh()).dispose });
+    this.disposables.push(
+      { dispose: deps.co.requestsChanged.on(() => void this.refresh()).dispose },
+      // Busy or not decides the buttons and the message box; any feature's run also affects the draft.
+      { dispose: deps.co.runningChanged.on(() => void this.refresh()).dispose },
+    );
     if (featureId) this.bind(featureId);
   }
 
@@ -248,7 +266,8 @@ export class FeaturePanel {
   async refresh(liveCost?: number): Promise<void> {
     const co = this.deps.co;
     if (!this.featureId) {
-      this.post({ type: 'state', draft: true, feature: null, spec: null, composer: composerFor(undefined, false, false), defaultBudgetUsd: this.deps.defaultBudgetUsd(), busyElsewhere: !!co.activeFeatureId });
+      const notSetUp = (await this.deps.foldersNotSetUp?.().catch(() => [])) ?? [];
+      this.post({ type: 'state', draft: true, feature: null, spec: null, composer: composerFor(undefined, false, false), defaultBudgetUsd: this.deps.defaultBudgetUsd(), busyElsewhere: !!co.activeFeatureId, notSetUp });
       return;
     }
     const f = await co.getFeature(this.featureId);
@@ -297,7 +316,7 @@ export class FeaturePanel {
       }
       if (!this.featureId) {
         if (m.type !== 'send' || !m.text.trim()) return;
-        const id = await a.create(m.text, m.budgetUsd);
+        const id = await a.create(m.text, m.budgetUsd, { withoutProof: m.withoutProof });
         if (!id) return;
         FeaturePanel.panels.delete(DRAFT);
         const other = FeaturePanel.panels.get(id);
@@ -324,6 +343,12 @@ export class FeaturePanel {
           break;
         case 'fix':
           await a.fix(id);
+          break;
+        case 'withoutProof':
+          await a.withoutProof(id);
+          break;
+        case 'addProof':
+          await a.addProof(id);
           break;
         case 'editSpec':
           await a.editSpec(id);
@@ -454,7 +479,7 @@ export function html(webview: vscode.Webview, n: string): string {
 <footer>
   <textarea id="input" placeholder=""></textarea>
   <div class="row"><span class="hint" id="hint">Enter to send · Shift+Enter for a new line</span>
-    <span class="row flat"><span id="budgetBox" hidden>Budget $ <input id="budget" class="w6" type="number" min="0.5" step="0.5"></span><button id="sendBtn">Send</button></span></div>
+    <span class="row flat"><label id="noProofBox" hidden title="Claude plans and implements the feature, but Kode-S runs no build or tests, so nothing is verified. Folders need no commands. You can add proof later."><input type="checkbox" id="noProof"> Without proof</label><span id="budgetBox" hidden>Budget $ <input id="budget" class="w6" type="number" min="0.5" step="0.5"></span><button id="sendBtn">Send</button></span></div>
 </footer>
 <script nonce="${n}">
 (function () {
@@ -488,12 +513,14 @@ export function html(webview: vscode.Webview, n: string): string {
     const text = $('input').value;
     if (state.composer.mode !== 'fix' && !text.trim()) return;
     const extra = { text };
-    if (state.draft) extra.budgetUsd = $('budget').value;
+    if (state.draft) { extra.budgetUsd = $('budget').value; if ($('noProof').checked) extra.withoutProof = true; }
     send('send', extra);
     $('input').value = '';
     if (state.draft) { $('sendBtn').disabled = true; $('hint').textContent = 'Starting…'; }
   }
   $('sendBtn').addEventListener('click', submit);
+  let noProofTouched = false;
+  $('noProof').addEventListener('change', () => { noProofTouched = true; renderChat(); });
   $('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
 
   function renderComposer() {
@@ -503,7 +530,10 @@ export function html(webview: vscode.Webview, n: string): string {
     $('sendBtn').textContent = c.button;
     $('sendBtn').disabled = c.mode === 'disabled' || (state.draft && state.busyElsewhere);
     $('budgetBox').hidden = !state.draft;
+    $('noProofBox').hidden = !state.draft;
     if (state.draft && !$('budget').value) $('budget').value = state.defaultBudgetUsd;
+    // Folders without commands can't be proven, so the draft starts without proof (until the user changes it).
+    if (state.draft && !noProofTouched) $('noProof').checked = (state.notSetUp || []).length > 0;
     $('hint').textContent = state.draft && state.busyElsewhere ? 'Another feature is running. Kode-S runs one feature at a time.' : 'Enter to send · Shift+Enter for a new line';
   }
 
@@ -515,10 +545,11 @@ export function html(webview: vscode.Webview, n: string): string {
       case 'awaiting-approval': return [2, false];
       case 'approved': case 'implementing': return [3, false];
       case 'verifying': case 'repairing': return [4, false];
-      case 'passed': return [5, false];
+      case 'passed': case 'implemented': return [5, false];
       default: return [f.proof ? 4 : f.approval ? 3 : state.spec ? 2 : 1, true];
     }
   }
+  const finished = (st) => st === 'passed' || st === 'implemented';
   function renderHeader() {
     const steps = $('steps'); steps.textContent = '';
     if (state.draft) {
@@ -528,9 +559,14 @@ export function html(webview: vscode.Webview, n: string): string {
     }
     const f = state.feature, s = state.spec;
     $('title').textContent = (s && s.title) || f.description.split('\\n')[0].slice(0, 120);
-    $('meta').textContent = state.statusText + ' · ' + state.progress + ' · cost ' + money(f.costUsd) + ' of ' + money(f.budgetUsd) + (f.approval ? ' · spec approved' : '');
+    $('meta').textContent = state.statusText + (state.progress !== state.statusText ? ' · ' + state.progress : '') + ' · cost ' + money(f.costUsd) + ' of ' + money(f.budgetUsd) + (f.approval ? ' · spec approved' : '') + (f.skipProof && f.status !== 'implemented' ? ' · without proof' : '');
     const [now, err] = stage(f);
-    STAGES.forEach((name, i) => steps.append(el('span', { class: 'step' + (i < now || (i === now && f.status === 'passed') ? ' done' : '') + (i === now && f.status !== 'passed' ? (err ? ' err' : ' now') : '') }, name)));
+    const done = finished(f.status);
+    STAGES.forEach((name, i) => {
+      // Without proof the Prove step is skipped, not done.
+      if (name === 'Prove' && f.skipProof) { steps.append(el('span', { class: 'step', title: 'Kode-S runs no build or tests for this feature' }, 'No proof')); return; }
+      steps.append(el('span', { class: 'step' + (i < now || (i === now && done) ? ' done' : '') + (i === now && !done ? (err ? ' err' : ' now') : '') }, name));
+    });
     $('reason').textContent = f.reason || state.specError || '';
     const a = $('actions'); a.textContent = '';
     const st = f.status;
@@ -543,10 +579,16 @@ export function html(webview: vscode.Webview, n: string): string {
     if (state.canFix) btn('Fix failures', 'fix');
     if ((st === 'blocked' || st === 'failed' || st === 'cancelled' || st === 'stale') && f.approval) btn('Continue', 'implement', state.canFix ? 'secondary' : '');
     if (f.budgetExhausted) btn('Raise budget and continue', 'raiseBudget');
-    if (st === 'failed' || st === 'blocked' || st === 'cancelled') btn('Re-plan…', 'replan', 'secondary');
-    if (st === 'passed' || st === 'stale' || st === 'approved') btn('Edit spec JSON', 'editSpec', 'secondary');
+    if (st === 'implemented') btn('Add proof…', 'addProof');
+    if (canGoWithoutProof(f)) btn('Continue without proof', 'withoutProof', 'secondary');
+    if (st === 'failed' || st === 'blocked' || st === 'cancelled' || st === 'implemented') btn('Re-plan…', 'replan', 'secondary');
+    if (st === 'passed' || st === 'stale' || st === 'approved' || st === 'implemented') btn('Edit spec JSON', 'editSpec', 'secondary');
     // Any unfinished feature can be put aside; Continue and Re-plan still work on a cancelled one.
-    if (st !== 'passed' && st !== 'cancelled') btn('Cancel feature', 'cancel', 'secondary');
+    if (!finished(st) && st !== 'cancelled') btn('Cancel feature', 'cancel', 'secondary');
+  }
+  // Proof can be turned off whenever the feature is waiting for you and is not proven yet.
+  function canGoWithoutProof(f) {
+    return !f.skipProof && !state.busy && ['awaiting-approval', 'approved', 'blocked', 'failed', 'cancelled'].includes(f.status);
   }
 
   // ---- chat transcript
@@ -569,15 +611,25 @@ export function html(webview: vscode.Webview, n: string): string {
   function renderChat() {
     const chat = $('chat'); chat.textContent = '';
     if (state && state.draft) {
+      const noProof = $('noProof').checked;
+      const notSetUp = state.notSetUp || [];
       chat.append(el('div', { class: 'welcome' },
         el('h2', {}, 'What should Claude build?'),
         el('p', {}, 'Describe the feature in the box below, the way you would to a colleague. Then:'),
         el('ol', {},
           el('li', {}, 'Claude reads your folders (read-only) and may ask you questions here.'),
-          el('li', {}, 'It writes a spec sheet: acceptance criteria, tasks per folder, and the integration tests or UI automation that will prove each criterion.'),
+          el('li', {}, noProof
+            ? 'It writes a spec sheet: acceptance criteria and tasks per folder.'
+            : 'It writes a spec sheet: acceptance criteria, tasks per folder, and the integration tests or UI automation that will prove each criterion.'),
           el('li', {}, 'You approve the spec sheet (or ask for changes). Nothing is changed before that.'),
           el('li', {}, 'Claude implements it; you watch every step here and answer permission requests.'),
-          el('li', {}, 'Kode-S runs your build and the named tests. If something fails, only that failure is fixed.'))));
+          el('li', {}, noProof
+            ? 'Without proof, Kode-S runs no build or tests: the feature ends as implemented, not proven. Review the changes yourself, or add proof later.'
+            : 'Kode-S runs your build and the named tests. If something fails, only that failure is fixed.')),
+        notSetUp.length
+          ? el('p', { class: 'card c-warn' }, (notSetUp.length === 1 ? 'The folder ' + notSetUp[0] + ' has' : 'The folders ' + notSetUp.join(', ') + ' have') + ' no build or test commands, so Kode-S can\\'t prove features there. ' +
+              (noProof ? '"Without proof" is checked, so you can start anyway. To have the feature proven, set up the folders first and uncheck it.' : 'Planning will stop until they are set up. Check "Without proof" to start anyway.'))
+          : null));
       return;
     }
     for (const e of entries) { const n = entryNode(e); if (n) chat.append(n); }
@@ -683,15 +735,22 @@ export function html(webview: vscode.Webview, n: string): string {
     if (st === 'awaiting-approval' && s) {
       card('', '📋 Spec sheet ready for your approval',
         el('p', {}, s.summary || ''),
-        el('p', { class: 'muted' }, s.criteria.length + ' acceptance criteria · ' + s.tasks.length + ' task(s) in ' + [...new Set(s.tasks.map((t) => t.folder))].join(', ') + ' · proven by ' + [...new Set(s.proofs.map((p) => p.kind === 'ui' ? 'UI automation' : 'integration tests'))].join(' and ')),
+        el('p', { class: 'muted' }, s.criteria.length + ' acceptance criteria · ' + s.tasks.length + ' task(s) in ' + [...new Set(s.tasks.map((t) => t.folder))].join(', ') + (f.skipProof ? ' · without proof: Kode-S runs no build or tests' : ' · proven by ' + [...new Set(s.proofs.map((p) => p.kind === 'ui' ? 'UI automation' : 'integration tests'))].join(' and '))),
         el('ul', {}, s.criteria.map((c) => el('li', {}, el('b', {}, c.id + ' '), c.text))),
         setupBlock(s, f),
         el('p', {}, 'Nothing changes in your folders until you approve. To change the plan, type your feedback below.'),
         el('div', { class: 'row' }, b('Approve spec', 'approve'), el('button', { class: 'secondary', onclick: () => showTab('spec') }, 'Open spec sheet'), b('Edit spec JSON', 'editSpec', 'secondary')));
     } else if (st === 'approved') {
-      card('good', '✓ Spec approved', el('p', {}, 'Claude will implement the tasks in order, then Kode-S runs your build and the named tests.'), el('div', { class: 'row' }, b('Implement', 'implement')));
+      card('good', '✓ Spec approved', el('p', {}, f.skipProof
+        ? 'Claude will implement the tasks in order. This feature is implemented without proof, so Kode-S runs no build or tests afterwards.'
+        : 'Claude will implement the tasks in order, then Kode-S runs your build and the named tests.'), el('div', { class: 'row' }, b('Implement', 'implement')));
     } else if (st === 'passed') {
       card('good', '✓ Passed: every criterion is proven', el('div', { class: 'row' }, el('button', { class: 'secondary', onclick: () => showTab('result') }, 'View proof')));
+    } else if (st === 'implemented') {
+      card('good', '✓ Implemented, not proven',
+        el('p', {}, 'Claude finished every task. This feature was implemented without proof: Kode-S ran no build or tests, so nothing is verified. Review the changes yourself (changed files are marked in the Folders view).'),
+        el('p', { class: 'muted' }, 'To have it proven, set up the folders\\' build and test commands and use Add proof: Claude re-plans the proofs and writes any tests still missing, then Kode-S runs them.'),
+        el('div', { class: 'row' }, b('Add proof…', 'addProof'), b('Re-plan…', 'replan', 'secondary')));
     } else if (state.canFix) {
       const p = f.proof;
       const failing = [...p.verify.filter((v) => !v.passed).map((v) => v.folder + ': ' + v.command + ' failed (exit ' + v.exitCode + ')'),
@@ -701,8 +760,12 @@ export function html(webview: vscode.Webview, n: string): string {
         el('div', { class: 'row' }, b('Fix failures', 'fix'), el('button', { class: 'secondary', onclick: () => showTab('result') }, 'View details')));
     } else if (st === 'blocked' || st === 'failed' || st === 'cancelled' || st === 'stale') {
       const nothing = st === 'blocked' && !f.approval && s && s.tasks.length === 0;
-      card('warn', st === 'cancelled' ? 'Cancelled' : st === 'stale' ? 'Needs re-verification' : nothing ? 'Nothing to build' : 'Stopped', el('p', {}, f.reason || ''),
+      // Planning stopped because folders have no commands: continuing without proof is the way on.
+      const needsSetup = !f.skipProof && /^Set up these folders/.test(f.reason || '');
+      card('warn', st === 'cancelled' ? 'Cancelled' : st === 'stale' ? 'Needs re-verification' : nothing ? 'Nothing to build' : needsSetup ? 'Folders need commands for proof' : 'Stopped', el('p', {}, f.reason || ''),
+        needsSetup ? el('p', { class: 'muted' }, 'Without proof, Claude plans and implements the feature, but Kode-S runs no build or tests, so nothing is verified. You can add proof later.') : null,
         el('div', { class: 'row' }, f.approval ? b('Continue', 'implement') : null, f.budgetExhausted ? b('Raise budget and continue', 'raiseBudget') : null,
+          !nothing && canGoWithoutProof(f) ? b('Continue without proof', 'withoutProof', needsSetup ? '' : 'secondary') : null,
           st !== 'cancelled' ? b('Cancel feature', 'cancel', 'secondary') : null));
     }
   }
@@ -752,7 +815,8 @@ export function html(webview: vscode.Webview, n: string): string {
         return el('tr', {}, el('td', {}, el('b', {}, t.id + ' '), t.title, t.size ? el('span', { class: 'pill' }, t.size) : null, el('div', { class: 'muted' }, t.instructions), files), el('td', {}, t.folder), el('td', {}, sel), el('td', {}, ag ? ag.model + ' · ' + ag.effort : el('span', { class: 'bad' }, 'unknown agent')));
       })));
     root.append(el('h2', {}, 'Proofs'));
-    root.append(el('table', {}, el('tr', {}, el('th', {}, 'Criterion'), el('th', {}, 'Kind'), el('th', {}, 'Command'), el('th', {}, 'Test IDs that must pass')),
+    if (f.skipProof) root.append(el('p', { class: 'muted' }, 'None: this feature is implemented without proof. Kode-S runs no build or tests, so nothing is verified.'));
+    else root.append(el('table', {}, el('tr', {}, el('th', {}, 'Criterion'), el('th', {}, 'Kind'), el('th', {}, 'Command'), el('th', {}, 'Test IDs that must pass')),
       s.proofs.map((p) => el('tr', {}, el('td', {}, p.criterion), el('td', {}, el('span', { class: 'pill' }, p.kind === 'ui' ? 'UI automation' : 'integration test')), el('td', {}, el('code', {}, p.folder + ':' + p.command)), el('td', {}, p.tests.map((t) => el('div', {}, el('code', {}, t))))))));
     const added = setupBlock(s, f);
     if (added) root.append(el('h2', {}, 'Setup changes'), added);
@@ -767,7 +831,7 @@ export function html(webview: vscode.Webview, n: string): string {
     const f = state.feature, s = state.spec;
     root.append(el('p', {}, el('b', {}, 'Status: '), state.statusText, f.reason ? ' — ' + f.reason : ''));
     const proof = f.proof;
-    if (!proof) root.append(el('p', { class: 'muted' }, 'Proof has not run yet.'));
+    if (!proof) root.append(el('p', { class: 'muted' }, f.skipProof ? 'Not proven: this feature is implemented without proof, so Kode-S runs no build or tests.' : 'Proof has not run yet.'));
     if (s && proof) {
       root.append(el('h2', {}, 'Criteria'));
       for (const c of s.criteria) {

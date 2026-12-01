@@ -148,6 +148,8 @@ export type FeatureStatus =
   | 'verifying'
   | 'repairing'
   | 'passed'
+  /** Every task is done, but the feature was implemented without proof: nothing was verified. */
+  | 'implemented'
   | 'failed'
   | 'blocked'
   | 'cancelled'
@@ -248,4 +250,10 @@ export interface Feature {
   proof?: ProofRecord;
   repairs: RepairAttempt[];
   feedback?: string;
+  /**
+   * Implement without proof: folders need no commands, the spec has no proofs, Kode-S runs no
+   * builds or tests, and the feature ends as `implemented` instead of `passed`. Part of what an
+   * approval binds.
+   */
+  skipProof?: boolean;
 }

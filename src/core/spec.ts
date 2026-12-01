@@ -234,35 +234,27 @@ export function openSpecProblems(spec: Spec): string[] {
   return errors;
 }
 
+/** How a feature is checked: with proof (the default) or implemented without proof. */
+export interface ProofOptions {
+  skipProof?: boolean;
+}
+
+export const NO_PROOF_IN_SPEC = 'This feature is implemented without proof: leave "proofs" empty and leave out "setup".';
+
+/** A spec for a feature without proof: the same spec with no proofs and no added commands. */
+export function withoutProofs(spec: Spec): Spec {
+  const { setup: _setup, ...rest } = spec;
+  return { ...rest, proofs: [] };
+}
+
 /** Problems that keep a spec from being approved. Empty means valid. */
-export function validateSpec(spec: Spec, ks: Kodespace, currentSetups: Record<string, FolderSetup | undefined>): string[] {
+export function validateSpec(spec: Spec, ks: Kodespace, currentSetups: Record<string, FolderSetup | undefined>, opts: ProofOptions = {}): string[] {
+  if (opts.skipProof) return validateUnprovenSpec(spec, ks);
   const errors: string[] = validateSpecCommands(spec, ks, currentSetups);
   // Proofs may use the folder's commands and the ones this spec adds.
   const setups = effectiveSetups(spec, currentSetups);
-  if (!spec.title.trim()) errors.push('The spec has no title.');
-  if (spec.criteria.length === 0) errors.push('The spec has no acceptance criteria.');
-  if (spec.tasks.length === 0) errors.push('The spec has no tasks.');
-
-  errors.push(...openSpecProblems(spec));
-  const critIds = new Set<string>();
-  for (const c of spec.criteria) {
-    if (!c.id) errors.push('A criterion has no ID.');
-    else if (critIds.has(c.id)) errors.push(`The criterion ID "${c.id}" is used twice.`);
-    critIds.add(c.id);
-    if (!c.text.trim()) errors.push(`Criterion ${c.id} has no text.`);
-  }
-
-  const taskIds = new Set<string>();
-  for (const t of spec.tasks) {
-    if (taskIds.has(t.id)) errors.push(`The task ID "${t.id}" is used twice.`);
-    taskIds.add(t.id);
-    if (!ks.folders[t.folder]) errors.push(`Task ${t.id} uses the unknown folder "${t.folder}".`);
-    if (!ks.agents[t.agent]) errors.push(`Task ${t.id} uses the unknown agent "${t.agent}".`);
-    if (!t.instructions.trim() && !t.title.trim()) errors.push(`Task ${t.id} has no instructions.`);
-    for (const f of t.files ?? []) {
-      if (/^([a-zA-Z]:)?[\\/]/.test(f.path) || f.path.split('/').includes('..')) errors.push(`Task ${t.id} lists the file "${f.path}", which is not a path inside its folder (use a path relative to the folder).`);
-    }
-  }
+  const critIds = new Set(spec.criteria.map((c) => c.id).filter(Boolean));
+  errors.push(...specContentProblems(spec, ks));
 
   for (const p of spec.proofs) {
     const where = `The proof for ${p.criterion || '(no criterion)'}`;
@@ -291,6 +283,43 @@ export function validateSpec(spec: Spec, ks: Kodespace, currentSetups: Record<st
   }
   for (const c of spec.setup ?? []) {
     if (!spec.proofs.some((p) => p.folder === c.folder && p.command === c.name)) errors.push(`The added command "${c.name}" for folder "${c.folder}" is not used by any proof.`);
+  }
+  return errors;
+}
+
+/** Without proof, folders need no setup: the spec only has to be complete and have no proofs. */
+function validateUnprovenSpec(spec: Spec, ks: Kodespace): string[] {
+  const errors = specContentProblems(spec, ks);
+  if (spec.proofs.length || spec.setup?.length) errors.push(NO_PROOF_IN_SPEC);
+  return errors;
+}
+
+/** What every spec needs, proven or not: a title, criteria, tasks, OpenSpec shape, known folders and agents. */
+function specContentProblems(spec: Spec, ks: Kodespace): string[] {
+  const errors: string[] = [];
+  if (!spec.title.trim()) errors.push('The spec has no title.');
+  if (spec.criteria.length === 0) errors.push('The spec has no acceptance criteria.');
+  if (spec.tasks.length === 0) errors.push('The spec has no tasks.');
+
+  errors.push(...openSpecProblems(spec));
+  const critIds = new Set<string>();
+  for (const c of spec.criteria) {
+    if (!c.id) errors.push('A criterion has no ID.');
+    else if (critIds.has(c.id)) errors.push(`The criterion ID "${c.id}" is used twice.`);
+    critIds.add(c.id);
+    if (!c.text.trim()) errors.push(`Criterion ${c.id} has no text.`);
+  }
+
+  const taskIds = new Set<string>();
+  for (const t of spec.tasks) {
+    if (taskIds.has(t.id)) errors.push(`The task ID "${t.id}" is used twice.`);
+    taskIds.add(t.id);
+    if (!ks.folders[t.folder]) errors.push(`Task ${t.id} uses the unknown folder "${t.folder}".`);
+    if (!ks.agents[t.agent]) errors.push(`Task ${t.id} uses the unknown agent "${t.agent}".`);
+    if (!t.instructions.trim() && !t.title.trim()) errors.push(`Task ${t.id} has no instructions.`);
+    for (const f of t.files ?? []) {
+      if (/^([a-zA-Z]:)?[\\/]/.test(f.path) || f.path.split('/').includes('..')) errors.push(`Task ${t.id} lists the file "${f.path}", which is not a path inside its folder (use a path relative to the folder).`);
+    }
   }
   return errors;
 }
@@ -354,14 +383,16 @@ export function specFolders(spec: Spec): string[] {
 
 /**
  * What an approval binds: the spec, the setups of the folders it uses, and the settings of
- * the agents it uses (plus the planner and diagnoser). Folder `.claude/` files are not included.
+ * the agents it uses (plus the planner and diagnoser), and whether the feature is implemented
+ * without proof. Folder `.claude/` files are not included.
  */
-export function approvalHash(spec: Spec, ks: Kodespace, setups: Record<string, FolderSetup | undefined>): string {
+export function approvalHash(spec: Spec, ks: Kodespace, setups: Record<string, FolderSetup | undefined>, opts: ProofOptions = {}): string {
   const folders = specFolders(spec);
   const agentNames = [...new Set([...spec.tasks.map((t) => t.agent), 'diagnoser'])].sort();
   const agents: Record<string, AgentProfile | null> = {};
   for (const a of agentNames) agents[a] = ks.agents[a] ?? null;
   const setupPart: Record<string, unknown> = {};
   for (const f of folders.sort()) setupPart[f] = { path: ks.folders[f]?.path ?? null, setup: setups[f] ?? null };
-  return sha256(stableStringify({ spec, setups: setupPart, agents }));
+  // Added only when proof is off, so approvals of proven features keep their hashes.
+  return sha256(stableStringify({ spec, setups: setupPart, agents, ...(opts.skipProof ? { proof: false } : {}) }));
 }

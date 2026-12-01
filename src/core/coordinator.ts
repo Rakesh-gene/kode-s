@@ -8,6 +8,7 @@ import type { CommandRunner } from './commandRunner';
 import type { ProofChecker } from './proofChecker';
 import {
   KODE_S_ROLE,
+  KODE_S_ROLE_NO_PROOF,
   diagnosisPrompt,
   failureList,
   extractHandoff,
@@ -22,7 +23,7 @@ import {
 import { renderOpenSpec, type OpenSpecChange } from './openspec';
 import type { Redactor } from './redact';
 import { discoverClaudeConfig } from './setupDiscovery';
-import { approvalHash, inventoryProblems, normalizeSpec, parseSpec, setupAdditions, specFolders, taskFileProblems, validateSpec } from './spec';
+import { approvalHash, inventoryProblems, normalizeSpec, parseSpec, setupAdditions, specFolders, taskFileProblems, validateSpec, withoutProofs } from './spec';
 import type { Store } from './store';
 import type {
   CommandOutcome,
@@ -53,6 +54,9 @@ export function nothingToBuild(spec: Spec): string {
   const why = (spec.summary ?? '').trim() || 'The spec has no tasks';
   return `Claude found nothing to build. ${/[.!?]$/.test(why) ? why : `${why}.`} Cancel the feature, or re-plan with feedback.`;
 }
+
+/** Shown in the feature's activity when proof is turned off. */
+export const NO_PROOF_NOTE = 'Without proof: Claude plans and implements the feature, but Kode-S runs no build or tests, so nothing is verified.';
 
 /** A folder's own CLAUDE.md, skills and subagents, for the prompts of runs in it (undefined if it can't be read). */
 async function folderClaudeConfig(folderPath: string | undefined): Promise<FolderConfigInfo | undefined> {
@@ -125,6 +129,8 @@ export class Coordinator {
   readonly requestsChanged = new Emitter<PendingRequest[]>();
   /** Folder setups Kode-S changed itself (commands added by an approved spec). */
   readonly setupsChanged = new Emitter<string[]>();
+  /** A feature started or stopped running (its id). Views that show "running" refresh on it. */
+  readonly runningChanged = new Emitter<string>();
 
   private cache = new Map<string, Feature>();
   private busy: Busy | undefined;
@@ -214,7 +220,7 @@ export class Coordinator {
 
   // ---------------------------------------------------------------- planning
 
-  async createFeature(description: string, budgetUsd?: number): Promise<Feature> {
+  async createFeature(description: string, budgetUsd?: number, opts: { skipProof?: boolean } = {}): Promise<Feature> {
     if (!description.trim()) throw new Error('Describe the feature first.');
     if (this.busy) throw new Error('Another feature is running. Kode-S runs one feature at a time.');
     const f: Feature = {
@@ -227,10 +233,64 @@ export class Coordinator {
       costUsd: 0,
       runs: [],
       repairs: [],
+      ...(opts.skipProof ? { skipProof: true } : {}),
     };
     await this.save(f);
     this.entry(f.id, 'user', f.description);
+    if (f.skipProof) this.status(f.id, NO_PROOF_NOTE);
     return f;
+  }
+
+  /**
+   * Implement without proof from now on (for example when folders have no test commands yet).
+   * The approval is removed and the spec loses its proofs and added commands. Returns 'plan'
+   * when there is no spec with tasks yet, so the caller plans; otherwise the spec waits for
+   * approval again ('ready'), or is blocked when it is still not valid ('blocked').
+   */
+  async withoutProof(id: string): Promise<'plan' | 'ready' | 'blocked'> {
+    const f = await this.must(id);
+    if (this.busy?.featureId === id || ACTIVE_STATUSES.includes(f.status)) throw new Error('The feature is busy. Wait for it to stop, or cancel it first.');
+    if (f.status === 'passed') throw new Error('This feature has passed: it is already proven.');
+    if (f.skipProof) throw new Error('This feature is already implemented without proof.');
+    const { spec } = await this.readSpec(id);
+    await this.update(f, { skipProof: true, approval: undefined, reason: undefined, budgetExhausted: undefined });
+    this.status(id, NO_PROOF_NOTE);
+    if (!spec || spec.tasks.length === 0) return 'plan';
+    const stripped = withoutProofs(spec);
+    await this.d.store.writeSpec(id, stripped);
+    await this.writeOpenSpec(id).catch((err: Error) => this.d.log?.(`OpenSpec copy of ${id} not written: ${err.message}`));
+    const { ks, setups } = await this.context();
+    const errors = validateSpec(stripped, ks, setups, { skipProof: true });
+    if (errors.length) {
+      await this.update(f, { status: 'blocked', reason: `The spec is not valid: ${errors.join(' ')} Edit the spec or re-plan with feedback.` });
+      return 'blocked';
+    }
+    await this.update(f, { status: 'awaiting-approval' });
+    return 'ready';
+  }
+
+  /**
+   * Turns proof back on for a feature implemented without it, and re-plans: the spec gains a
+   * proof for every criterion, plus tasks for the tests that are still missing. Tasks already
+   * done keep their IDs, so they are not run again.
+   */
+  async addProof(id: string): Promise<void> {
+    const f = await this.must(id);
+    if (!f.skipProof) throw new Error('This feature is already implemented with proof.');
+    if (this.busy) throw new Error(this.busy.featureId === id ? 'This feature is already running.' : 'Another feature is running. Kode-S runs one feature at a time.');
+    const { ks, setups } = await this.context();
+    const notSetUp = Object.keys(ks.folders).filter((a) => !setups[a]);
+    if (notSetUp.length) throw new Error(`Set up these folders before adding proof: ${notSetUp.join(', ')}. Proof needs their build and test commands.`);
+    const { spec } = await this.readSpec(id);
+    const done = (spec?.tasks ?? []).filter((t) => f.runs.some((r) => r.kind === 'task' && r.taskId === t.id && r.status === 'completed')).map((t) => t.id);
+    await this.update(f, { skipProof: false, approval: undefined, reason: undefined });
+    const feedback = [
+      'Prove this feature now: add a proof for every criterion, using the folder commands that write a test report (add a command under "setup" only where a folder has a runner but no command for it).',
+      done.length
+        ? `Tasks ${done.join(', ')} are already implemented. Keep them in the spec unchanged, with the same IDs (Kode-S does not run them again), check what they built, and add new tasks with new IDs only for the tests and changes still needed to prove the criteria.`
+        : 'No task has been implemented yet.',
+    ].join(' ');
+    await this.plan(id, feedback);
   }
 
   /** Runs the planner read-only and stores a spec awaiting approval. */
@@ -238,9 +298,13 @@ export class Coordinator {
     await this.exclusive(id, async (busy) => {
       const f = await this.must(id);
       const { ks, setups } = await this.context();
+      const proofOpts = { skipProof: !!f.skipProof };
       const notSetUp = Object.keys(ks.folders).filter((a) => !setups[a]);
       if (Object.keys(ks.folders).length === 0) throw new StopError('blocked', 'The kodespace has no folders.');
-      if (notSetUp.length) throw new StopError('blocked', `Set up these folders before planning: ${notSetUp.join(', ')}.`);
+      // Proof needs every folder's commands. Without proof, Kode-S runs nothing, so none are needed.
+      if (notSetUp.length && !f.skipProof) {
+        throw new StopError('blocked', `Set up these folders before planning: ${notSetUp.join(', ')}. Or continue without proof.`);
+      }
       const previous = feedback ? (await this.readSpec(id)).spec : undefined;
       if (feedback) this.entry(id, 'user', feedback);
       await this.update(f, { status: 'planning', reason: undefined, approval: undefined, feedback });
@@ -255,7 +319,7 @@ export class Coordinator {
       const mapped = Object.entries(contexts).filter(([, t]) => t);
       if (mapped.length) this.status(id, `Project maps ready: ${mapped.map(([a, t]) => `${a} (~${Math.round(t!.length / 4)} tokens)`).join(', ')}`);
       const base = { kind: 'plan' as RunKind, folderAlias: firstAlias, otherAliases: rest, agentName: 'planner', mode: 'read-only' as const, ks, setups };
-      let result = await this.runAgent(busy, f, { ...base, prompt: planningPrompt(f.description, ks, setups, feedback, previous, configs, contexts) });
+      let result = await this.runAgent(busy, f, { ...base, prompt: planningPrompt(f.description, ks, setups, feedback, previous, configs, contexts, proofOpts) });
       if (result.status !== 'completed') throw this.runStop(result, 'Planning');
 
       // Kode-S checks the spec against the folders as they are, and sends the planner back to fix
@@ -265,9 +329,11 @@ export class Coordinator {
         let problems: string[];
         try {
           spec = parseSpec(result.finalMessage);
+          // Proofs the planner wrote anyway are dropped rather than sent back for correction.
+          if (f.skipProof) spec = withoutProofs(spec);
           await this.d.store.writeSpec(id, spec);
           await this.writeOpenSpec(id).catch((err: Error) => this.d.log?.(`OpenSpec copy of ${id} not written: ${err.message}`));
-          problems = validateSpec(spec, ks, setups);
+          problems = validateSpec(spec, ks, setups, proofOpts);
           if (problems.length === 0) problems = [...inventoryProblems(spec, inventories), ...(await taskFileProblems(spec, ks))];
         } catch (err) {
           problems = [`No spec JSON was found in the answer (${(err as Error).message}).`];
@@ -292,8 +358,8 @@ export class Coordinator {
         result = await this.runAgent(busy, f, {
           ...base,
           prompt: sessionId
-            ? specCorrectionPrompt(problems)
-            : planningPrompt(f.description, ks, setups, `${feedback ? `${feedback}\n\n` : ''}Kode-S rejected the last spec:\n${problems.map((p) => `- ${p}`).join('\n')}`, spec, configs, contexts),
+            ? specCorrectionPrompt(problems, proofOpts)
+            : planningPrompt(f.description, ks, setups, `${feedback ? `${feedback}\n\n` : ''}Kode-S rejected the last spec:\n${problems.map((p) => `- ${p}`).join('\n')}`, spec, configs, contexts, proofOpts),
           resumeSessionId: sessionId,
         });
         if (result.status !== 'completed') throw this.runStop(result, 'Planning');
@@ -353,7 +419,8 @@ export class Coordinator {
       if (error && f.status !== 'cancelled') await this.update(f, { status: 'blocked', reason: error, approval: undefined });
       return;
     }
-    const hash = approvalHash(spec, ks, setups);
+    const proofOpts = { skipProof: !!f.skipProof };
+    const hash = approvalHash(spec, ks, setups, proofOpts);
     if (f.approval && f.approval.hash === hash) return;
     if (f.status === 'passed') {
       await this.update(f, { status: 'stale', reason: 'The spec or folder setup changed after the feature passed. Approve again and continue to re-verify.', approval: undefined });
@@ -365,7 +432,7 @@ export class Coordinator {
       if (f.status !== 'blocked' || f.reason !== reason || f.approval) await this.update(f, { status: 'blocked', reason, approval: undefined });
       return;
     }
-    const errors = validateSpec(spec, ks, setups);
+    const errors = validateSpec(spec, ks, setups, proofOpts);
     if (errors.length) {
       await this.update(f, { status: 'blocked', reason: `The spec is not valid: ${errors.join(' ')}`, approval: undefined });
     } else if (f.approval || f.status === 'blocked' || f.status === 'failed' || f.status === 'awaiting-approval' || f.status === 'stale') {
@@ -388,10 +455,11 @@ export class Coordinator {
     const { spec, error } = await this.readSpec(id);
     if (!spec) throw new Error(error ?? 'The feature has no spec yet.');
     const ctx = await this.context();
-    const errors = validateSpec(spec, ctx.ks, ctx.setups);
+    const proofOpts = { skipProof: !!f.skipProof };
+    const errors = validateSpec(spec, ctx.ks, ctx.setups, proofOpts);
     if (errors.length) throw new Error(`The spec is not valid: ${errors.join(' ')}`);
     // Approving the spec approves the proof commands it adds: save them to the folder setups.
-    const additions = setupAdditions(spec, ctx.setups);
+    const additions = f.skipProof ? {} : setupAdditions(spec, ctx.setups);
     for (const [alias, setup] of Object.entries(additions)) {
       await this.d.store.writeSetup(alias, setup);
       const added = (spec.setup ?? []).filter((c) => c.folder === alias).map((c) => `"${c.name}" (${c.run.join(' ')})`);
@@ -399,10 +467,10 @@ export class Coordinator {
     }
     if (Object.keys(additions).length) this.setupsChanged.fire(Object.keys(additions));
     const { ks, setups } = Object.keys(additions).length ? await this.context() : ctx;
-    const hash = approvalHash(spec, ks, setups);
+    const hash = approvalHash(spec, ks, setups, proofOpts);
     const sameApproval = f.approval?.hash === hash;
     await this.update(f, {
-      status: f.status === 'passed' ? 'passed' : 'approved',
+      status: f.status === 'passed' || f.status === 'implemented' ? f.status : 'approved',
       approval: { hash, at: nowIso() },
       reason: undefined,
       // The repair budget is per approval.
@@ -418,8 +486,10 @@ export class Coordinator {
       let f = await this.must(id);
       const { spec, ks, setups } = await this.checkApproval(f);
       await this.update(f, { status: 'implementing', reason: undefined, budgetExhausted: false });
+      const proofOpts = { skipProof: !!f.skipProof };
 
-      await this.ensureDependencies(busy, f, spec, ks, setups);
+      // Without proof Kode-S runs no commands at all, not even the dependency check.
+      if (!f.skipProof) await this.ensureDependencies(busy, f, spec, ks, setups);
 
       for (const task of spec.tasks) {
         f = await this.must(id);
@@ -446,7 +516,7 @@ export class Coordinator {
           ...base,
           prompt: resumeSessionId
             ? 'Your previous run on this task was interrupted. Continue where you stopped and complete the task. End with a HANDOFF: line.'
-            : taskPrompt(spec, task, ks, handoffs, undefined, folderContext, claude),
+            : taskPrompt(spec, task, ks, handoffs, undefined, folderContext, claude, proofOpts),
           resumeSessionId,
         });
         if (resumeSessionId && result.status === 'failed' && !result.finalMessage) {
@@ -454,12 +524,18 @@ export class Coordinator {
           const fresh = (await this.folderContexts(ks, setups, [task.folder], TASK_BUDGET_CHARS, { [task.folder]: (task.files ?? []).map((x) => x.path) })).texts[task.folder];
           result = await this.runAgent(busy, f, {
             ...base,
-            prompt: taskPrompt(spec, task, ks, handoffs, 'An earlier attempt at this task was interrupted and may have left partial changes. Inspect the folder and complete the work.', fresh, claude),
+            prompt: taskPrompt(spec, task, ks, handoffs, 'An earlier attempt at this task was interrupted and may have left partial changes. Inspect the folder and complete the work.', fresh, claude, proofOpts),
           });
         }
         if (result.status !== 'completed') throw this.runStop(result, `Task ${task.id}`);
       }
 
+      if (f.skipProof) {
+        f = await this.must(id);
+        await this.update(f, { status: 'implemented', reason: undefined });
+        this.status(id, 'Implemented: every task is done. It was implemented without proof, so nothing was verified.');
+        return;
+      }
       await this.proveAndRepair(busy, id, spec, ks, setups);
     });
   }
@@ -722,7 +798,7 @@ export class Coordinator {
     if (!spec) throw new StopError('blocked', error ?? 'The feature has no spec.');
     const { ks, setups } = await this.context();
     if (!f.approval) throw new StopError('awaiting-approval', 'Approve the spec before implementing.');
-    if (approvalHash(spec, ks, setups) !== f.approval.hash) {
+    if (approvalHash(spec, ks, setups, { skipProof: !!f.skipProof }) !== f.approval.hash) {
       throw new StopError('awaiting-approval', 'The spec, a folder setup or an agent changed after approval. Review and approve again.');
     }
     return { spec, ks, setups };
@@ -982,7 +1058,7 @@ export class Coordinator {
       maxBudgetUsd,
       timeoutMinutes,
       resumeSessionId: o.resumeSessionId,
-      role: KODE_S_ROLE,
+      role: f.skipProof ? KODE_S_ROLE_NO_PROOF : KODE_S_ROLE,
     };
 
     const label = `${o.kind === 'task' ? o.taskId : o.kind} · ${o.folderAlias} · ${o.agentName} (${agent.model}, ${agent.effort})`;
@@ -1177,6 +1253,7 @@ export class Coordinator {
     if (this.busy) throw new Error(this.busy.featureId === id ? 'This feature is already running.' : 'Another feature is running. Kode-S runs one feature at a time.');
     const busy: Busy = { featureId: id, abort: new AbortController() };
     this.busy = busy;
+    this.runningChanged.fire(id);
     try {
       await body(busy);
     } catch (err) {
@@ -1194,6 +1271,8 @@ export class Coordinator {
       }
     } finally {
       this.busy = undefined;
+      // The last state change was announced while the feature was still running.
+      this.runningChanged.fire(id);
       void this.d.store.trimActivity(id).catch(() => undefined);
     }
   }

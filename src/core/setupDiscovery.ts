@@ -50,7 +50,7 @@ export async function discoverSetup(folder: string): Promise<SetupSuggestion> {
   }
   const merged = mergeSuggestions(found);
   if (!Object.values(merged.setup.commands).some((c) => c.report)) {
-    merged.notes.push('At least one test command must write a report before planning, because proof is read from reports, not console text.');
+    merged.notes.push('At least one test command must write a report for Kode-S to prove features here, because proof is read from reports, not console text.');
   }
   return merged;
 }

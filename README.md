@@ -31,7 +31,7 @@ describe a feature → Claude plans a spec (OpenSpec) → you approve it
 - VS Code 1.140 or later, in a trusted workspace.
 - An **Anthropic API key** from the [Claude Console](https://platform.claude.com/). Usage is billed to your own account. Amazon Bedrock, Google Vertex AI and Microsoft Foundry can be chosen instead; they are in preview and not yet verified.
 - Internet access to `registry.npmjs.org` **once**: the first time Kode-S needs Claude, it downloads Anthropic's Claude runtime (about 150 MB) and checks it against the hash Kode-S was built with. On a machine without that access, set `kodeS.claudeExecutable` to an installed `claude`. You don't need to install the `claude` CLI otherwise.
-- In each folder, a test command that writes a report: Vitest/Jest JSON, Playwright JSON, JUnit XML, TRX, Mocha, RSpec or Dart JSON. Folder setup suggests one from your project files (npm, .NET, Python, Java, Go, Rust, Ruby, PHP, C/C++, Swift, Dart, Elixir) and explains what's missing.
+- For proof, in each folder, a test command that writes a report: Vitest/Jest JSON, Playwright JSON, JUnit XML, TRX, Mocha, RSpec or Dart JSON. Folder setup suggests one from your project files (npm, .NET, Python, Java, Go, Rust, Ruby, PHP, C/C++, Swift, Dart, Elixir) and explains what's missing. Without these commands you can still have a feature implemented [without proof](#without-proof).
 - Git is optional. It is used for the change markers and **Open Changes** in the Folders view.
 
 ## Get started
@@ -53,6 +53,10 @@ Each acceptance criterion in a spec names its proof:
 | `ui` | Behaviour a user sees and clicks through | Playwright JSON |
 
 Before a proof, Kode-S deletes old reports, runs the folder's build and the named test commands, reads the fresh reports, and checks that every named test ID is present exactly once and passed. It records a fingerprint of the source, so a passed feature whose code changes later shows as **stale** until it is proven again.
+
+### Without proof
+
+When a folder has no build or test commands yet, or you just want the code written, check **Without proof** when you describe the feature (it starts checked when a folder is not set up), or click **Continue without proof** on a feature that stopped. Claude still plans the feature, you still approve the spec, and Claude implements it, but Kode-S runs no build or tests: the feature ends as **implemented, not proven**, and checking the changes is up to you. Later, set up the folders and click **Add proof**: Claude re-plans the proofs and writes any tests still missing, without redoing the finished tasks, and Kode-S proves the feature as usual.
 
 ## Data and privacy
 

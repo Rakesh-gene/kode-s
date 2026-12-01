@@ -13,7 +13,7 @@ interface Handle {
 }
 type PanelApi = Api & {
   panels: { draftFeature(): Handle | undefined; feature(id: string): Handle | undefined; agent(name?: string): Handle | undefined };
-  kodespace: { current?: { agents: Record<string, { model: string; effort: string; description?: string }> } };
+  kodespace: { current?: { agents: Record<string, { model: string; effort: string; description?: string; instructions?: string }> } };
 };
 
 const TEST_ID = 'multiply multiplies two numbers';
@@ -314,8 +314,75 @@ describe('Agent editor: one form for name, model and effort', () => {
     assert.strictEqual(await form.receive({ type: 'save', form: { name: 'renamed', model: 'claude-opus-5-5', effort: 'high' } }), false);
     assert.strictEqual(await form.receive({ type: 'save', form: { name: 'planner', model: 'claude-sonnet-5-5', effort: 'medium' } }), true);
     assert.deepStrictEqual(api.kodespace.current!.agents.planner, { model: 'claude-sonnet-5-5', effort: 'medium' });
-    assert.strictEqual(await form.receive({ type: 'save', form: { name: 'planner', model: original.model, effort: original.effort, description: original.description ?? '' } }), true);
+    assert.strictEqual(
+      await form.receive({ type: 'save', form: { name: 'planner', model: original.model, effort: original.effort, description: original.description ?? '', instructions: original.instructions ?? '' } }),
+      true,
+    );
     assert.deepStrictEqual(api.kodespace.current!.agents.planner, original);
     form.dispose();
+  });
+});
+
+describe('Without proof: Claude implements the feature and Kode-S runs nothing', () => {
+  let api: PanelApi;
+  let restore: (() => void)[] = [];
+
+  beforeEach(async () => {
+    api = (await getApi()) as PanelApi;
+    await waitFor(() => api.coordinator.activeFeatureId === undefined, 30000, 'idle');
+    const info = stub(api, 'info', () => undefined);
+    const warn = stub(api, 'warn', () => undefined);
+    restore = [info.restore, warn.restore];
+  });
+  afterEach(async function () {
+    restore.forEach((r) => r());
+    if (this.currentTest?.state === 'failed') console.log('--- Kode-S log tail:\n' + api.log.lines.slice(-40).join(''));
+  });
+
+  it('a feature started without proof from the chat ends implemented, not proven, with no proof run', async () => {
+    const agent = new ScriptedAgent([plan(false), impl('wrong')]);
+    api.setAdapter(agent);
+    await vscode.commands.executeCommand('kodeS.newFeature');
+    const chat = api.panels.draftFeature()!;
+    compilePageScript(chat.html);
+    await chat.receive({ type: 'ready' });
+    await chat.receive({ type: 'send', text: 'Multiply, without proof', budgetUsd: 2, withoutProof: true });
+    const id = chat.id!;
+    await idle(api, id, 'awaiting-approval');
+    await waitFor(() => !!lastState(api, id)?.spec, 10000, 'spec in the chat');
+    let state = lastState(api, id)!;
+    assert.strictEqual(state.feature.skipProof, true);
+    // The planner's proofs are dropped: nothing will be run.
+    assert.deepStrictEqual(state.spec.proofs, []);
+
+    await chat.receive({ type: 'approve' });
+    await chat.receive({ type: 'implement' });
+    await idle(api, id, 'implemented');
+    const f = (await api.coordinator.getFeature(id))!;
+    assert.strictEqual(f.proof, undefined, 'no proof ran, so the wrong implementation is not caught');
+    assert.deepStrictEqual(agent.runs.map((r) => `${r.agent.name}:${r.mode}`), ['planner:read-only', 'coder:write']);
+    // Once the run has ended, the chat shows the result and offers Re-plan (it is not left looking busy).
+    await waitFor(() => lastState(api, id)?.feature.status === 'implemented' && lastState(api, id)?.busy === false, 10000, 'implemented in the chat');
+    state = lastState(api, id)!;
+    assert.strictEqual(state.statusText, 'implemented, not proven');
+    assert.strictEqual(state.composer.button, 'Re-plan');
+    chat.dispose();
+  });
+
+  it('a feature waiting for approval switches to without proof from its chat', async () => {
+    api.setAdapter(new ScriptedAgent([plan(false)]));
+    const id = (await vscode.commands.executeCommand('kodeS.newFeature', { description: 'Multiply, proof dropped later', budgetUsd: 2 })) as string;
+    await idle(api, id, 'awaiting-approval');
+    assert.strictEqual((await api.coordinator.readSpec(id)).spec!.proofs.length, 1);
+    await vscode.commands.executeCommand('kodeS.approveSpec', id);
+    const chat = api.panels.feature(id)!;
+    await chat.receive({ type: 'withoutProof' });
+    const f = (await api.coordinator.getFeature(id))!;
+    assert.strictEqual(f.skipProof, true);
+    assert.strictEqual(f.status, 'awaiting-approval');
+    assert.strictEqual(f.approval, undefined, 'turning proof off needs a new approval');
+    assert.deepStrictEqual((await api.coordinator.readSpec(id)).spec!.proofs, []);
+    await chat.receive({ type: 'cancel' });
+    chat.dispose();
   });
 });

@@ -266,6 +266,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     { dispose: coordinator.activity.on((e) => e.entry.kind === 'tool-result' && decorations.refreshAll()).dispose },
     vscode.workspace.onDidSaveTextDocument((doc) => decorations.changed(doc.uri.fsPath)),
     vscode.window.onDidChangeWindowState((w) => w.focused && decorations.refreshAll()),
+    { dispose: coordinator.runningChanged.on(() => {
+        featuresTree.refresh();
+        void updateStatus();
+      }).dispose },
     { dispose: coordinator.setupsChanged.on(() => {
         foldersTree.refresh();
         FeaturePanel.refreshAll();
@@ -356,11 +360,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   };
 
   const actions: FeatureActions = {
-    create: async (description, budgetUsd) => {
+    create: async (description, budgetUsd, opts) => {
       if (!(await ensureReady())) return undefined;
-      const f = await coordinator.createFeature(description, budgetUsd);
+      const f = await coordinator.createFeature(description, budgetUsd, { skipProof: opts?.withoutProof });
       void run(coordinator.plan(f.id));
       return f.id;
+    },
+    withoutProof: async (id) => {
+      if (!(await ensureReady())) return;
+      // With no spec yet (planning stopped for folder setup), plan now; otherwise the spec waits for approval.
+      if ((await coordinator.withoutProof(id)) === 'plan') void run(coordinator.plan(id));
+    },
+    addProof: async (id) => {
+      if (!(await ensureReady())) return;
+      if (!FeaturePanel.get(id)) openFeature(id);
+      void run(coordinator.addProof(id));
     },
     approve: async (id) => {
       await coordinator.approve(id);
@@ -418,6 +432,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     reportsRoot: kodespacesUri,
     readActivity: async (fid: string) => (await store.readActivity(fid, 800)) as ActivityEntry[],
     defaultBudgetUsd: () => config().get<number>('featureBudgetUsd', 10),
+    foldersNotSetUp: async () => {
+      const out: string[] = [];
+      for (const alias of Object.keys(kodespace.current?.folders ?? {})) if (!(await store.readSetup(alias))) out.push(alias);
+      return out;
+    },
   };
   const openFeature = (id: string) => FeaturePanel.show(id, panelDeps);
 
@@ -557,15 +576,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   });
 
   // New Feature opens the feature chat; the description typed there creates the feature.
-  // A preset ({ description, budgetUsd }) creates it directly (used by tests and scripts).
+  // A preset ({ description, budgetUsd, withoutProof }) creates it directly (used by tests and scripts).
   reg('kodeS.newFeature', async (preset?: unknown) => {
     if (!(await ensureReady())) return undefined;
-    const p = preset as { description?: string; budgetUsd?: number } | undefined;
+    const p = preset as { description?: string; budgetUsd?: number; withoutProof?: boolean } | undefined;
     if (!p?.description) {
       FeaturePanel.showDraft(panelDeps);
       return undefined;
     }
-    const id = await actions.create(p.description, p.budgetUsd);
+    const id = await actions.create(p.description, p.budgetUsd, { withoutProof: p.withoutProof === true });
     if (id) openFeature(id);
     return id;
   });

@@ -26,8 +26,8 @@ export type Script = (ctl: Ctl) => Promise<{ status?: string; finalMessage?: str
 
 export interface Api {
   coordinator: {
-    getFeature(id: string): Promise<{ id: string; status: string; reason?: string; costUsd: number; runs: { costUsd: number; kind: string }[]; approval?: unknown; proof?: { passed: boolean; proofs: { kind: string; passed: boolean }[] } } | undefined>;
-    readSpec(id: string): Promise<{ spec?: { title: string; tasks: { id: string; agent: string }[] } }>;
+    getFeature(id: string): Promise<{ id: string; status: string; reason?: string; costUsd: number; runs: { costUsd: number; kind: string }[]; approval?: unknown; skipProof?: boolean; proof?: { passed: boolean; proofs: { kind: string; passed: boolean }[] } } | undefined>;
+    readSpec(id: string): Promise<{ spec?: { title: string; tasks: { id: string; agent: string }[]; proofs: unknown[] } }>;
     pendingRequests(): { request: { id: string; kind: string; toolName?: string; input?: unknown }; state: string }[];
     allRequests(): { request: { id: string }; state: string; decision?: Decision }[];
     decide(id: string, d: Decision): boolean;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createKodespace, addFolder, upsertAgent } from '../../src/core/kodespace';
-import { approvalHash, extractJson, parseSpec, setupAdditions, validateSpec } from '../../src/core/spec';
-import { diagnosisPrompt, fixPrompt, folderClaudeSection, isRepeatedStrategy, parseDiagnosis, planningPrompt, taskPrompt } from '../../src/core/prompts';
+import { approvalHash, extractJson, NO_PROOF_IN_SPEC, parseSpec, setupAdditions, validateSpec, withoutProofs } from '../../src/core/spec';
+import { diagnosisPrompt, fixPrompt, folderClaudeSection, isRepeatedStrategy, parseDiagnosis, planningPrompt, SPEC_SCHEMA_NO_PROOF, specCorrectionPrompt, taskPrompt } from '../../src/core/prompts';
 import type { FolderSetup, Spec } from '../../src/core/types';
 import { CHANGE, crit } from './helpers';
 
@@ -179,6 +179,35 @@ describe('prompts', () => {
     // Long descriptions are cut short.
     const long = folderClaudeSection({ claudeMd: false, skills: ['x'], subagents: [], skillInfo: [{ name: 'x', description: 'a'.repeat(1000) }] }, 'write');
     expect(long).toMatch(/- x: a{299}…/);
+  });
+
+  it('without proof, a spec needs no proofs and no folder setup, must have no proofs, and the approval binds the choice', () => {
+    const base = { ...JSON.parse(JSON.stringify(spec)), proofs: [] } as Spec;
+    // With proof (the default) the same spec is missing its proofs.
+    expect(validateSpec(base, ks, setups).join(' ')).toMatch(/has no proof/);
+    // Without proof, folders need no setup at all.
+    expect(validateSpec(base, ks, {}, { skipProof: true })).toEqual([]);
+    expect(validateSpec(spec, ks, setups, { skipProof: true })).toEqual([NO_PROOF_IN_SPEC]);
+    expect(withoutProofs({ ...spec, setup: [] })).toEqual(base);
+    // The content rules still apply.
+    expect(validateSpec({ ...base, tasks: [] }, ks, {}, { skipProof: true })).toContain('The spec has no tasks.');
+    expect(approvalHash(base, ks, setups, { skipProof: true })).not.toBe(approvalHash(base, ks, setups));
+    expect(approvalHash(base, ks, setups, { skipProof: false })).toBe(approvalHash(base, ks, setups));
+  });
+
+  it('the planning, correction and task prompts drop the proof rules without proof', () => {
+    const p = planningPrompt('Add multiply', ks, {}, undefined, undefined, {}, {}, { skipProof: true });
+    expect(p).toMatch(/## This feature is implemented without proof[\s\S]*"proofs": \[\] and leave out "setup"/);
+    expect(p).toMatch(/## Kodespace folders\n/);
+    expect(p).not.toMatch(/How the feature will be proven|Adding a proof command|not set up|exact test ID/);
+    expect(p).toMatch(/For this feature "proofs" is \[\]/);
+    // The answer shape has an empty proofs list and no setup, and is still valid JSON in outline.
+    expect(SPEC_SCHEMA_NO_PROOF).toMatch(/"files": \[[^\n]*\] \}\],\n {2}"proofs": \[\]\n\}$/);
+    expect(SPEC_SCHEMA_NO_PROOF).not.toMatch(/"setup"/);
+    expect(specCorrectionPrompt(['x'], { skipProof: true })).toMatch(/keep "proofs" empty/);
+    const task = taskPrompt(withoutProofs(spec), spec.tasks[0], ks, [], undefined, undefined, undefined, { skipProof: true });
+    expect(task).toMatch(/## Tests \(this feature is implemented without proof\)/);
+    expect(task).not.toMatch(/Write these tests with exactly these names/);
   });
 
   it('parses diagnoses and rejects repeated strategies', () => {

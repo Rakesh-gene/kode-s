@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Implement a feature without proof.** Folders no longer need build and test commands before you can plan:
+  - Check **Without proof** when you describe a feature. It starts checked when a folder is not set up.
+  - On a feature that stopped, including one whose planning stopped for folder setup, click **Continue without proof**.
+  - Claude plans and implements as usual, but Kode-S runs no build or tests, and the feature ends as **implemented, not proven**.
+  - **Add proof** later re-plans the proofs once the folders are set up. Finished tasks are not redone.
+- Fixed: the feature chat could stay in its "Claude is working" state after a run ended, until something else refreshed it.
+- Fixed: the chat header repeated the status ("awaiting approval · awaiting approval").
+
 ## 0.2.4
 
 - **The starting agents have real instructions.** A new kodespace's `planner`, `coder` and `diagnoser` now come with a meaningful description (which the planner reads when it assigns tasks) and detailed role instructions appended to their system prompt. Edit them like any agent. Existing kodespaces are not changed, because agent settings are part of what an approval binds.
