@@ -142,37 +142,67 @@ export class Store {
   }
 
   async appendActivity(id: string, entry: unknown): Promise<void> {
-    const file = path.join(this.featureDir(id), 'activity.jsonl');
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.appendFile(file, JSON.stringify(entry) + '\n');
+    await appendLine(path.join(this.featureDir(id), 'activity.jsonl'), entry);
   }
 
   /** Keeps the activity log bounded. Called at natural break points, not on every append. */
   async trimActivity(id: string): Promise<void> {
-    const file = path.join(this.featureDir(id), 'activity.jsonl');
-    const text = await readText(file);
-    if (!text) return;
-    const lines = text.split('\n').filter(Boolean);
-    if (lines.length > MAX_ACTIVITY_LINES) {
-      await writeFileAtomic(file, lines.slice(-MAX_ACTIVITY_LINES).join('\n') + '\n');
-    }
+    await trimLines(path.join(this.featureDir(id), 'activity.jsonl'));
   }
 
   async readActivity(id: string, limit = 2000): Promise<unknown[]> {
-    const text = await readText(path.join(this.featureDir(id), 'activity.jsonl'));
-    if (!text) return [];
-    return text
-      .split('\n')
-      .filter(Boolean)
-      .slice(-limit)
-      .map((l) => {
-        try {
-          return JSON.parse(l);
-        } catch {
-          return undefined;
-        }
-      })
-      .filter((x) => x !== undefined);
+    return readLines(path.join(this.featureDir(id), 'activity.jsonl'), limit);
+  }
+
+  // ---- chats: chats/<id>/{chat.json, activity.jsonl}
+
+  chatDir(id: string): string {
+    return path.join(this.root, 'chats', safeName(id));
+  }
+
+  async listChats<T extends { updatedAt: string }>(): Promise<T[]> {
+    let names: string[] = [];
+    try {
+      names = await fs.readdir(path.join(this.root, 'chats'));
+    } catch {
+      return [];
+    }
+    const out: T[] = [];
+    for (const n of names) {
+      const c = await this.readChat<T>(n);
+      if (c) out.push(c);
+    }
+    return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async readChat<T>(id: string): Promise<T | undefined> {
+    const text = await readText(path.join(this.chatDir(id), 'chat.json'));
+    if (text === undefined) return undefined;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async writeChat(chat: { id: string }): Promise<void> {
+    await writeFileAtomic(path.join(this.chatDir(chat.id), 'chat.json'), JSON.stringify(chat, null, 2));
+  }
+
+  async deleteChat(id: string): Promise<void> {
+    await fs.rm(this.chatDir(id), { recursive: true, force: true });
+  }
+
+  async appendChatActivity(id: string, entry: unknown): Promise<void> {
+    await appendLine(path.join(this.chatDir(id), 'activity.jsonl'), entry);
+  }
+
+  async trimChatActivity(id: string): Promise<void> {
+    await trimLines(path.join(this.chatDir(id), 'activity.jsonl'));
+  }
+
+  async readChatActivity(id: string, limit = 2000): Promise<unknown[]> {
+    return readLines(path.join(this.chatDir(id), 'activity.jsonl'), limit);
   }
 
   /** Copies a proof report into storage under its content hash. Returns the stored path. */
@@ -186,6 +216,35 @@ export class Store {
     await writeFileAtomic(dest, data);
     return dest;
   }
+}
+
+async function appendLine(file: string, entry: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.appendFile(file, JSON.stringify(entry) + '\n');
+}
+
+async function trimLines(file: string): Promise<void> {
+  const text = await readText(file);
+  if (!text) return;
+  const lines = text.split('\n').filter(Boolean);
+  if (lines.length > MAX_ACTIVITY_LINES) await writeFileAtomic(file, lines.slice(-MAX_ACTIVITY_LINES).join('\n') + '\n');
+}
+
+async function readLines(file: string, limit: number): Promise<unknown[]> {
+  const text = await readText(file);
+  if (!text) return [];
+  return text
+    .split('\n')
+    .filter(Boolean)
+    .slice(-limit)
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((x) => x !== undefined);
 }
 
 async function readText(file: string): Promise<string | undefined> {

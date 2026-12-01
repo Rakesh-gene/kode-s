@@ -1,11 +1,13 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { describeDecision, describeRequest, type Coordinator, type PendingRequest } from '../core/coordinator';
+import { describeDecision, describeRequest, summarizeInput, type Coordinator, type PendingRequest } from '../core/coordinator';
 import { excludeMatcher, listDirectory, type DirEntry } from '../core/fileList';
 import { decorationUri, pathKey, type GitDecorations } from './fileDecorations';
 import { agentRole } from '../core/kodespace';
 import { discoverClaudeConfig, setupState } from '../core/setupDiscovery';
 import type { Feature, FeatureStatus, Spec } from '../core/types';
+import type { ChatService } from '../core/chat';
+import { describeAccess } from '../core/prompts';
 import type { KodespaceService } from './kodespaceService';
 
 type Node = vscode.TreeItem & { children?: () => Promise<Node[]> | Node[] };
@@ -382,12 +384,47 @@ export class RequestsTree extends Tree {
   }
 
   private node(r: PendingRequest): Node {
-    const text = describeRequest(r.request);
+    const text = r.request.kind === 'question' ? describeRequest(r.request) : summarizeInput(r.request.input, r.roots);
     const what = r.request.kind === 'question' ? 'Question' : r.request.toolName;
-    const state = r.state === 'pending' ? 'waiting for you' : r.state === 'cancelled' ? 'cancelled' : r.decision ? describeDecision(r.decision) : r.state;
-    const n = leaf(`${what}: ${text.slice(0, 80)}`, `${r.folderAlias} · ${state}`, r.state === 'pending' ? 'bell-dot' : 'history', text);
+    const scope = r.ownerKind === 'chat' ? 'chat' : 'task';
+    const state = r.state === 'pending' ? 'waiting for you' : r.state === 'cancelled' ? 'cancelled' : r.decision ? describeDecision(r.decision, scope) : r.state;
+    const n = leaf(`${what}: ${text.slice(0, 80)}`, `${r.ownerKind === 'chat' ? 'chat · ' : ''}${r.folderAlias} · ${state}`, r.state === 'pending' ? 'bell-dot' : 'history', text);
     n.id = `request:${r.request.id}:${r.state}`;
     if (r.state === 'pending') n.command = { command: 'kodeS.reviewRequest', title: 'Review', arguments: [r.request.id] };
     return n;
+  }
+}
+
+// ---------------------------------------------------------------- Chats
+
+/** "5 min ago", "3 h ago", "2 days ago", or the date. */
+export function ago(iso: string, now = Date.now()): string {
+  const s = Math.max(0, (now - Date.parse(iso)) / 1000);
+  if (!Number.isFinite(s)) return '';
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  if (s < 7 * 86400) return `${Math.floor(s / 86400)} day${Math.floor(s / 86400) === 1 ? '' : 's'} ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+/** The kodespace's saved chats, newest first. */
+export class ChatsTree extends Tree {
+  constructor(private readonly chats: ChatService) {
+    super();
+  }
+
+  protected async roots(): Promise<Node[]> {
+    return (await this.chats.list()).map((c) => {
+      const running = this.chats.isRunning(c.id);
+      const access = c.access.edits ? ' · can edit' : c.access.commands ? ' · can run commands' : '';
+      const n = leaf(c.title, `${running ? 'answering · ' : ''}$${c.costUsd.toFixed(2)} · ${ago(c.updatedAt)}${access}`, running ? 'loading~spin' : 'comment-discussion');
+      n.tooltip = new vscode.MarkdownString(`**${c.title}**\n\nAgent ${c.agent}${c.focus ? ` · working folder ${c.focus}` : ''} · may ${describeAccess(c.access)}\n\n$${c.costUsd.toFixed(2)} of $${c.budgetUsd.toFixed(2)}`);
+      n.id = `chat:${c.id}:${running ? 'running' : 'idle'}`;
+      n.contextValue = running ? 'chat-running' : 'chat';
+      n.command = { command: 'kodeS.openChat', title: 'Open Chat', arguments: [c.id] };
+      (n as Node & { chatId: string }).chatId = c.id;
+      return n;
+    });
   }
 }

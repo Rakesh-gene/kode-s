@@ -2,7 +2,7 @@
   "name": "kode-s",
   "displayName": "Kode-S",
   "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "publisher": "RakeshRajaiah",
   "author": {
     "name": "Rakesh-gene"
@@ -78,6 +78,10 @@
           "name": "Features"
         },
         {
+          "id": "kodeS.chats",
+          "name": "Chats"
+        },
+        {
           "id": "kodeS.requests",
           "name": "Requests"
         }
@@ -93,6 +97,11 @@
         "view": "kodeS.folders",
         "contents": "No kodespace is open.\n[Open Kodespace](command:kodeS.openKodespace)\n[Create Kodespace](command:kodeS.createKodespace)\nKode-S saves kodespaces by name, outside your folders. [Show where](command:kodeS.revealKodespace)",
         "when": "kodeS.connected && !kodeS.hasKodespace"
+      },
+      {
+        "view": "kodeS.chats",
+        "contents": "Ask Kode-S about your folders: how something works, where it is, or a small change.\n[Ask Kode-S](command:kodeS.newChat)",
+        "when": "kodeS.hasKodespace"
       }
     ],
     "commands": [
@@ -294,6 +303,46 @@
         "title": "Fix Failures",
         "category": "Kode-S",
         "icon": "$(wrench)"
+      },
+      {
+        "command": "kodeS.newChat",
+        "title": "Ask Kode-S",
+        "icon": "$(comment-discussion)",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.openChat",
+        "title": "Open Chat",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.askAbout",
+        "title": "Ask Kode-S About This",
+        "icon": "$(comment-discussion)",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.askAboutSelection",
+        "title": "Ask Kode-S About Selection",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.renameChat",
+        "title": "Rename Chat",
+        "icon": "$(edit)",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.deleteChat",
+        "title": "Delete Chat",
+        "icon": "$(trash)",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.stopChat",
+        "title": "Stop Answer",
+        "icon": "$(debug-stop)",
+        "category": "Kode-S"
       }
     ],
     "menus": {
@@ -357,6 +406,11 @@
           "command": "kodeS.showActivity",
           "when": "view == kodeS.features && kodeS.hasKodespace",
           "group": "navigation@2"
+        },
+        {
+          "command": "kodeS.newChat",
+          "when": "view == kodeS.chats && kodeS.hasKodespace",
+          "group": "navigation@1"
         }
       ],
       "view/item/context": [
@@ -439,6 +493,26 @@
           "command": "kodeS.exportOpenSpec",
           "when": "view == kodeS.features && viewItem =~ /^feature-(?!planning)/",
           "group": "1_open@2"
+        },
+        {
+          "command": "kodeS.askAbout",
+          "when": "view == kodeS.folders && viewItem =~ /^(folder|dir|file|file-changed)$/",
+          "group": "0_ask@1"
+        },
+        {
+          "command": "kodeS.stopChat",
+          "when": "view == kodeS.chats && viewItem == chat-running",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.renameChat",
+          "when": "view == kodeS.chats && viewItem =~ /^chat/",
+          "group": "1_chat@1"
+        },
+        {
+          "command": "kodeS.deleteChat",
+          "when": "view == kodeS.chats && viewItem == chat",
+          "group": "1_chat@2"
         }
       ],
       "commandPalette": [
@@ -465,6 +539,33 @@
         {
           "command": "kodeS.openChanges",
           "when": "false"
+        },
+        {
+          "command": "kodeS.askAbout",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.renameChat",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.deleteChat",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.stopChat",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.askAboutSelection",
+          "when": "editorHasSelection && kodeS.hasKodespace"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "kodeS.askAboutSelection",
+          "when": "editorHasSelection && kodeS.hasKodespace",
+          "group": "kodeS@1"
         }
       ]
     },
@@ -525,11 +626,24 @@
           "minimum": 0,
           "description": "Default budget per feature, in US dollars."
         },
+        "kodeS.chatBudgetUsd": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "description": "Default budget per chat, in US dollars. A chat stops when it is spent; raise it in the chat to continue."
+        },
         "kodeS.taskTimeoutMinutes": {
           "type": "number",
           "default": 60,
           "minimum": 1,
           "description": "Default active work per task run. Time waiting on you is not counted."
+        },
+        "kodeS.maxRepairCycles": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 10,
+          "markdownDescription": "Automatic repair cycles per approval when proof fails (each is a diagnosis and a fix). A repair that repeats an earlier strategy is rejected and counts as a cycle. `0` turns automatic repair off; **Fix failures** still works."
         },
         "kodeS.claudeExecutable": {
           "type": "string",

@@ -37,10 +37,11 @@ export class RequestUi {
     for (const r of this.co.pendingRequests()) {
       if (this.notified.has(r.request.id)) continue;
       this.notified.add(r.request.id);
+      const where = r.ownerKind === 'chat' ? `a chat (${r.folderAlias})` : r.folderAlias;
       const text =
         r.request.kind === 'question'
-          ? `Claude has ${r.request.questions.length === 1 ? 'a question' : `${r.request.questions.length} questions`} in ${r.folderAlias}`
-          : `Claude wants to ${verb(r.request.toolName)} \`${summarizeInput(r.request.input).slice(0, 80)}\` in ${r.folderAlias}`;
+          ? `Claude has ${r.request.questions.length === 1 ? 'a question' : `${r.request.questions.length} questions`} in ${where}`
+          : `Claude wants to ${verb(r.request.toolName)} \`${summarizeInput(r.request.input, r.roots).slice(0, 80)}\` in ${where}`;
       void this.ui.info(text, 'Review').then((choice) => {
         if (choice === 'Review') void this.review(r.request.id);
       });
@@ -64,27 +65,30 @@ export class RequestUi {
     if (r.request.kind !== 'permission') return undefined;
     const { toolName, input, reason } = r.request;
     await this.showDiffPreview(r);
+    const chat = r.ownerKind === 'chat';
     const detail = [
       `Tool: ${toolName}`,
-      `Folder: ${r.folderAlias} (${r.folder})`,
+      `${chat ? 'Chat, working folder' : 'Folder'}: ${r.folderAlias} (${r.folder})`,
       `Agent: ${r.agent}`,
       `Why you are asked: ${reason}`,
       '',
       'Full input:',
       JSON.stringify(input, null, 2),
     ].join('\n');
-    const choice = await this.ui.modal(`Claude wants to use ${toolName}`, detail, 'Allow once', 'Allow for this task', 'Deny…', 'Stop task');
+    const allowScope = chat ? 'Allow for this chat' : 'Allow for this task';
+    const stop = chat ? 'Stop answer' : 'Stop task';
+    const choice = await this.ui.modal(`Claude wants to use ${toolName}`, detail, 'Allow once', allowScope, 'Deny…', stop);
     switch (choice) {
       case 'Allow once':
         return { type: 'allow-once' };
-      case 'Allow for this task':
+      case allowScope:
         return { type: 'allow-task' };
       case 'Deny…': {
         const message = await this.ui.inputBox({ title: 'Deny', prompt: 'Optional message to Claude (what to do instead)' });
         if (message === undefined) return undefined; // escaped: still pending
         return { type: 'deny', message: message || undefined };
       }
-      case 'Stop task':
+      case stop:
         return { type: 'stop' };
       default:
         return undefined; // closed: still pending

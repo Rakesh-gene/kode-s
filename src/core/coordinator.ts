@@ -22,6 +22,7 @@ import {
 } from './prompts';
 import { renderOpenSpec, type OpenSpecChange } from './openspec';
 import type { Redactor } from './redact';
+import { RequestBroker, type PendingRequest } from './requests';
 import { discoverClaudeConfig } from './setupDiscovery';
 import { approvalHash, inventoryProblems, normalizeSpec, parseSpec, setupAdditions, specFolders, taskFileProblems, validateSpec, withoutProofs } from './spec';
 import type { Store } from './store';
@@ -42,7 +43,10 @@ import { ACTIVE_STATUSES } from './types';
 import { Emitter, newId, nowIso, stableStringify, tail } from './util';
 import { readReportText } from './reports';
 
+/** The default number of automatic repair cycles per approval (setting `kodeS.maxRepairCycles`). */
 export const MAX_REPAIR_CYCLES = 3;
+/** The most automatic repair cycles the setting allows. */
+export const REPAIR_CYCLES_LIMIT = 10;
 /** How many times the planner is sent back to correct a spec Kode-S can't approve. */
 export const MAX_SPEC_CORRECTIONS = 2;
 
@@ -59,7 +63,7 @@ export function nothingToBuild(spec: Spec): string {
 export const NO_PROOF_NOTE = 'Without proof: Claude plans and implements the feature, but Kode-S runs no build or tests, so nothing is verified.';
 
 /** A folder's own CLAUDE.md, skills and subagents, for the prompts of runs in it (undefined if it can't be read). */
-async function folderClaudeConfig(folderPath: string | undefined): Promise<FolderConfigInfo | undefined> {
+export async function folderClaudeConfig(folderPath: string | undefined): Promise<FolderConfigInfo | undefined> {
   if (!folderPath) return undefined;
   try {
     const c = await discoverClaudeConfig(folderPath);
@@ -72,6 +76,20 @@ async function folderClaudeConfig(folderPath: string | undefined): Promise<Folde
 export interface CoordinatorSettings {
   featureBudgetUsd: number;
   taskTimeoutMinutes: number;
+  /** Automatic repair cycles per approval (0 turns automatic repair off; Fix still works). Default 3. */
+  maxRepairCycles?: number;
+}
+
+/** The repair limit from settings: a whole number from 0 to REPAIR_CYCLES_LIMIT, else the default. */
+export function repairLimit(value: number | undefined): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? Math.min(value, REPAIR_CYCLES_LIMIT) : MAX_REPAIR_CYCLES;
+}
+
+/** Why the feature failed once automatic repair is used up (or off). */
+function repairsExhausted(limit: number, reason: string | undefined): string {
+  return limit === 0
+    ? `Proof failed: ${reason ?? ''} Automatic repair is off (kodeS.maxRepairCycles is 0). Describe what to fix and use Fix, or re-plan.`
+    : `Proof still fails after ${limit} repair cycle${limit === 1 ? '' : 's'}: ${reason ?? ''} Describe what to fix and use Fix, or re-plan.`;
 }
 
 export interface ActivityEntry {
@@ -83,17 +101,7 @@ export interface ActivityEntry {
   partial?: boolean;
 }
 
-export interface PendingRequest {
-  request: AgentRequest;
-  featureId: string;
-  folder: string;
-  folderAlias: string;
-  agent: string;
-  label: string;
-  createdAt: string;
-  state: 'pending' | 'decided' | 'cancelled' | 'remembered';
-  decision?: Decision;
-}
+export type { PendingRequest } from './requests';
 
 export interface CoordinatorDeps {
   store: Store;
@@ -103,6 +111,10 @@ export interface CoordinatorDeps {
   redactor: Redactor;
   settings: () => CoordinatorSettings;
   log?: (line: string) => void;
+  /** Shared with chats; a new broker is made when none is given. */
+  requests?: RequestBroker;
+  /** Why no feature may run now (for example a chat that can edit files is running). */
+  blockedBy?: () => string | undefined;
 }
 
 interface Busy {
@@ -126,7 +138,9 @@ class StopError extends Error {
 export class Coordinator {
   readonly featureChanged = new Emitter<Feature>();
   readonly activity = new Emitter<{ featureId: string; entry: ActivityEntry }>();
-  readonly requestsChanged = new Emitter<PendingRequest[]>();
+  /** Requests of feature runs and chats (one broker for both). */
+  readonly broker: RequestBroker;
+  readonly requestsChanged: Emitter<PendingRequest[]>;
   /** Folder setups Kode-S changed itself (commands added by an approved spec). */
   readonly setupsChanged = new Emitter<string[]>();
   /** A feature started or stopped running (its id). Views that show "running" refresh on it. */
@@ -134,11 +148,14 @@ export class Coordinator {
 
   private cache = new Map<string, Feature>();
   private busy: Busy | undefined;
-  private requests: PendingRequest[] = [];
-  private decideFns = new Map<string, (d: Decision) => void>();
-  private requestSeq = 0;
 
-  constructor(private readonly d: CoordinatorDeps) {}
+  constructor(private readonly d: CoordinatorDeps) {
+    this.broker = d.requests ?? new RequestBroker();
+    this.requestsChanged = this.broker.changed;
+    this.broker.decided.on((pr) => {
+      if (pr.ownerKind === 'feature' && pr.decision) this.entry(pr.ownerId, 'request', `${describeDecision(pr.decision)}: ${describeRequest(pr.request, pr.roots)}`, pr.label);
+    });
+  }
 
   // ---------------------------------------------------------------- queries
 
@@ -179,11 +196,11 @@ export class Coordinator {
   }
 
   pendingRequests(): PendingRequest[] {
-    return this.requests.filter((r) => r.state === 'pending');
+    return this.broker.pending();
   }
 
   allRequests(): PendingRequest[] {
-    return [...this.requests];
+    return this.broker.all();
   }
 
   // ---------------------------------------------------------------- startup
@@ -199,9 +216,7 @@ export class Coordinator {
     this.cache.clear();
     this.mapCache.clear();
     this.mapBuilds.clear();
-    this.requests = [];
-    this.decideFns.clear();
-    this.requestsChanged.fire([]);
+    this.broker.clear();
     await this.recover();
   }
 
@@ -223,6 +238,8 @@ export class Coordinator {
   async createFeature(description: string, budgetUsd?: number, opts: { skipProof?: boolean } = {}): Promise<Feature> {
     if (!description.trim()) throw new Error('Describe the feature first.');
     if (this.busy) throw new Error('Another feature is running. Kode-S runs one feature at a time.');
+    const blocked = this.d.blockedBy?.();
+    if (blocked) throw new Error(blocked);
     const f: Feature = {
       id: newId(),
       description: description.trim(),
@@ -610,21 +627,9 @@ export class Coordinator {
 
   // ---------------------------------------------------------------- requests
 
-  /** A decision is accepted only for a request that is still pending, and only once. */
+  /** A decision is accepted only for a request that is still pending, and only once (feature or chat). */
   decide(requestId: string, decision: Decision): boolean {
-    const pr = this.requests.find((r) => r.request.id === requestId);
-    if (!pr || pr.state !== 'pending') return false;
-    if (pr.request.kind === 'question' && decision.type !== 'answer' && decision.type !== 'deny' && decision.type !== 'stop') return false;
-    if (pr.request.kind === 'permission' && decision.type === 'answer') return false;
-    const fn = this.decideFns.get(requestId);
-    if (!fn) return false;
-    pr.state = 'decided';
-    pr.decision = decision;
-    this.decideFns.delete(requestId);
-    fn(decision);
-    this.requestsChanged.fire(this.allRequests());
-    this.entry(pr.featureId, 'request', `${describeDecision(decision)}: ${describeRequest(pr.request)}`, pr.label);
-    return true;
+    return this.broker.decide(requestId, decision);
   }
 
   // ---------------------------------------------------------------- try commands (folder setup)
@@ -761,6 +766,12 @@ export class Coordinator {
     }
     await this.d.store.writeJson(file, out);
     return out;
+  }
+
+  /** The project maps (and test inventories) of the given folders, rendered for a chat prompt. */
+  async contextTexts(aliases: string[], budgetChars: number): Promise<Record<string, string | undefined>> {
+    const { ks, setups } = await this.context();
+    return (await this.folderContexts(ks, setups, aliases, budgetChars)).texts;
   }
 
   /** Maps and inventories of the given folders, rendered for a prompt within a size budget. */
@@ -929,9 +940,8 @@ export class Coordinator {
       if (!autoRepair) {
         throw new StopError('failed', `The fix did not make the proof pass: ${record.reason ?? ''} Describe what to fix and use Fix again, or re-plan.`);
       }
-      if (automatic(f) >= MAX_REPAIR_CYCLES) {
-        throw new StopError('failed', `Proof still fails after ${MAX_REPAIR_CYCLES} repair cycles: ${record.reason ?? ''} Describe what to fix and use Fix, or re-plan.`);
-      }
+      const limit = repairLimit(this.d.settings().maxRepairCycles);
+      if (automatic(f) >= limit) throw new StopError('failed', repairsExhausted(limit, record.reason));
       await this.repairCycle(busy, id, spec, ks, setups, record);
     }
   }
@@ -947,7 +957,8 @@ export class Coordinator {
   ): Promise<void> {
     let f = await this.must(id);
     const cycle = f.repairs.length + 1;
-    const label = user.requested ? `Fix ${cycle}` : `Repair ${f.repairs.filter((r) => !r.requested).length + 1}/${MAX_REPAIR_CYCLES}`;
+    const limit = repairLimit(this.d.settings().maxRepairCycles);
+    const label = user.requested ? `Fix ${cycle}` : `Repair ${f.repairs.filter((r) => !r.requested).length + 1}/${limit}`;
     const failures = failureList(record.verify, record.proofs);
     await this.update(f, { status: 'repairing' });
     this.status(id, `${label}: diagnosing ${failures.length} failure${failures.length === 1 ? '' : 's'}`);
@@ -983,9 +994,7 @@ export class Coordinator {
       f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: d.strategy, folder: d.folder, outcome: 'rejected' });
       await this.update(f, { repairs: f.repairs });
       this.entry(id, 'status', `${label} rejected: it repeats an earlier strategy.`);
-      if (f.repairs.filter((r) => !r.requested).length >= MAX_REPAIR_CYCLES) {
-        throw new StopError('failed', `Proof still fails after ${MAX_REPAIR_CYCLES} repair cycles: ${record.reason ?? ''} Describe what to fix and use Fix, or re-plan.`);
-      }
+      if (f.repairs.filter((r) => !r.requested).length >= limit) throw new StopError('failed', repairsExhausted(limit, record.reason));
       return this.repairCycle(busy, id, spec, ks, setups, record);
     }
     f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: d.strategy, folder: d.folder, outcome: 'pending', note: user.note, requested: user.requested });
@@ -993,16 +1002,20 @@ export class Coordinator {
 
     this.status(id, `${label}: fixing in ${d.folder}: ${d.strategy}`);
     const agentName = [...spec.tasks].reverse().find((t) => t.folder === d.folder)?.agent ?? 'coder';
-    const fix = await this.runAgent(busy, f, {
-      kind: 'fix',
-      folderAlias: d.folder,
-      otherAliases: Object.keys(ks.folders).filter((a) => a !== d.folder),
-      agentName,
-      prompt: fixPrompt(spec, d, cycle, failures, user.note, await folderClaudeConfig(ks.folders[d.folder]?.path)),
-      mode: 'write',
-      ks,
-      setups,
+    // The fix continues the session that last worked in this folder with this agent (its task, or
+    // an earlier fix), which already knows the code. A new session is used when there is none or it is gone.
+    const continueFrom = repairSession(f.runs, d.folder, agentName);
+    const claude = await folderClaudeConfig(ks.folders[d.folder]?.path);
+    const base = { kind: 'fix' as RunKind, folderAlias: d.folder, otherAliases: Object.keys(ks.folders).filter((a) => a !== d.folder), agentName, mode: 'write' as const, ks, setups };
+    let fix = await this.runAgent(busy, f, {
+      ...base,
+      prompt: fixPrompt(spec, d, cycle, failures, user.note, claude, { continued: !!continueFrom }),
+      resumeSessionId: continueFrom,
     });
+    if (continueFrom && fix.status === 'failed' && !fix.finalMessage && !busy.cancelReason) {
+      this.status(id, `${label}: the earlier session could not be continued; fixing in a new session`);
+      fix = await this.runAgent(busy, await this.must(id), { ...base, prompt: fixPrompt(spec, d, cycle, failures, user.note, claude) });
+    }
     if (fix.status !== 'completed') {
       f = await this.must(id);
       const last = f.repairs[f.repairs.length - 1];
@@ -1095,13 +1108,25 @@ export class Coordinator {
     );
 
     // Per-run "allow for this task" memory: exact tool name + input.
-    const remembered = new Set<string>();
-    let pendingCount = 0;
+    const hosted = this.broker.host(run, {
+      ownerId: f.id,
+      ownerKind: 'feature',
+      folder: folder.path,
+      folderAlias: o.folderAlias,
+      roots: Object.fromEntries(Object.entries(o.ks.folders).map(([a, x]) => [a, x.path])),
+      agent: o.agentName,
+      label,
+      remembered: new Set<string>(),
+      onPending: (pr) => this.entry(f.id, 'request', `Waiting for you: ${describeRequest(pr.request, pr.roots)}`, label),
+      onStop: () => {
+        busy.cancelReason = 'stop-task';
+      },
+    });
     let activeMs = 0;
     let lastTick = Date.now();
     const timer = setInterval(() => {
       const now = Date.now();
-      if (pendingCount === 0) activeMs += now - lastTick;
+      if (hosted.pendingCount() === 0) activeMs += now - lastTick;
       lastTick = now;
       if (activeMs > timeoutMinutes * 60_000 && !busy.cancelReason) {
         busy.cancelReason = 'timeout';
@@ -1112,41 +1137,6 @@ export class Coordinator {
     const pumpEvents = (async () => {
       for await (const ev of run.events) this.onAgentEvent(f.id, ev, label, baseCost, priorSessionCost);
     })();
-    // Kode-S gives every request its own ID; adapter IDs are only unique within one run.
-    const ownIds = new Map<string, string>();
-    const pumpRequests = (async () => {
-      for await (const adapterReq of run.requests) {
-        const req = { ...adapterReq, id: `q${++this.requestSeq}-${adapterReq.id}` } as AgentRequest;
-        ownIds.set(adapterReq.id, req.id);
-        if (req.kind === 'permission') {
-          const key = `${req.toolName}:${stableStringify(req.input)}`;
-          if (remembered.has(key)) {
-            run.decide(adapterReq.id, { type: 'allow-once' });
-            this.addRequest({ request: req, featureId: f.id, folder: folder.path, folderAlias: o.folderAlias, agent: o.agentName, label, createdAt: nowIso(), state: 'remembered', decision: { type: 'allow-task' } });
-            continue;
-          }
-        }
-        pendingCount++;
-        const pr: PendingRequest = { request: req, featureId: f.id, folder: folder.path, folderAlias: o.folderAlias, agent: o.agentName, label, createdAt: nowIso(), state: 'pending' };
-        this.decideFns.set(req.id, (decision) => {
-          pendingCount = Math.max(0, pendingCount - 1);
-          if (decision.type === 'allow-task' && req.kind === 'permission') remembered.add(`${req.toolName}:${stableStringify(req.input)}`);
-          if (decision.type === 'stop') busy.cancelReason = 'stop-task';
-          run.decide(adapterReq.id, decision);
-        });
-        this.addRequest(pr);
-      }
-    })();
-    run.onRequestClosed?.((adapterId) => {
-      const rid = ownIds.get(adapterId);
-      const pr = rid && this.requests.find((r) => r.request.id === rid && r.state === 'pending');
-      if (pr) {
-        pr.state = 'cancelled';
-        pendingCount = Math.max(0, pendingCount - 1);
-        this.decideFns.delete(pr.request.id);
-        this.requestsChanged.fire(this.allRequests());
-      }
-    });
 
     let result: AgentRunResult;
     try {
@@ -1156,17 +1146,8 @@ export class Coordinator {
     } finally {
       clearInterval(timer);
     }
-    await Promise.race([Promise.all([pumpEvents, pumpRequests]), new Promise((r) => setTimeout(r, 2000))]);
-    // Requests of a finished run can no longer be answered.
-    let changed = false;
-    for (const pr of this.requests) {
-      if (pr.state === 'pending' && pr.label === label && pr.featureId === f.id) {
-        pr.state = 'cancelled';
-        this.decideFns.delete(pr.request.id);
-        changed = true;
-      }
-    }
-    if (changed) this.requestsChanged.fire(this.allRequests());
+    await Promise.race([pumpEvents, new Promise((r) => setTimeout(r, 2000))]);
+    await hosted.finish();
     busy.run = undefined;
 
     if (busy.cancelReason === 'timeout' && result.status === 'cancelled') {
@@ -1236,21 +1217,11 @@ export class Coordinator {
     return ids;
   }
 
-  private addRequest(pr: PendingRequest): void {
-    this.requests.push(pr);
-    // Keep the history bounded.
-    const done = this.requests.filter((r) => r.state !== 'pending');
-    if (done.length > 200) {
-      const drop = new Set(done.slice(0, done.length - 200));
-      this.requests = this.requests.filter((r) => !drop.has(r));
-    }
-    this.requestsChanged.fire(this.allRequests());
-    if (pr.state === 'pending') this.entry(pr.featureId, 'request', `Waiting for you: ${describeRequest(pr.request)}`, pr.label);
-  }
-
   /** Runs one phase with the feature locked; maps stops and errors to feature states. */
   private async exclusive(id: string, body: (busy: Busy) => Promise<void>): Promise<void> {
     if (this.busy) throw new Error(this.busy.featureId === id ? 'This feature is already running.' : 'Another feature is running. Kode-S runs one feature at a time.');
+    const blocked = this.d.blockedBy?.();
+    if (blocked) throw new Error(blocked);
     const busy: Busy = { featureId: id, abort: new AbortController() };
     this.busy = busy;
     this.runningChanged.fire(id);
@@ -1334,35 +1305,54 @@ function round(n: number): number {
   return Math.round(n * 1e6) / 1e6;
 }
 
-export function summarizeInput(input: unknown): string {
+/** A path shown short: `alias/rel` inside a kodespace folder (alias → path), otherwise as given. */
+export function displayPath(p: string, roots?: Record<string, string>): string {
+  if (!roots || !path.isAbsolute(p)) return p;
+  for (const [alias, root] of Object.entries(roots)) {
+    const rel = path.relative(root, p);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) return `${alias}/${rel.split(path.sep).join('/')}`;
+  }
+  return p;
+}
+
+export function summarizeInput(input: unknown, roots?: Record<string, string>): string {
   if (!input || typeof input !== 'object') return '';
   const o = input as Record<string, unknown>;
   if (typeof o.command === 'string') return o.command;
-  if (typeof o.file_path === 'string') return path.basename(o.file_path) === o.file_path ? o.file_path : o.file_path;
+  if (typeof o.file_path === 'string') return displayPath(o.file_path, roots);
+  if (typeof o.notebook_path === 'string') return displayPath(o.notebook_path, roots);
   if (typeof o.pattern === 'string') return o.pattern;
   if (typeof o.skill === 'string') return o.skill;
   const s = JSON.stringify(o);
   return s.length > 200 ? s.slice(0, 200) + '…' : s;
 }
 
-export function describeRequest(r: AgentRequest): string {
+export function describeRequest(r: AgentRequest, roots?: Record<string, string>): string {
   if (r.kind === 'question') return r.questions.map((q) => q.question).join(' / ');
-  return `${r.toolName} ${summarizeInput(r.input)}`.trim();
+  return `${r.toolName} ${summarizeInput(r.input, roots)}`.trim();
 }
 
-export function describeDecision(d: Decision): string {
+export function describeDecision(d: Decision, scope: 'task' | 'chat' = 'task'): string {
   switch (d.type) {
     case 'allow-once':
       return 'Allowed once';
     case 'allow-task':
-      return 'Allowed for this task';
+      return `Allowed for this ${scope}`;
     case 'deny':
       return d.message ? `Denied ("${d.message}")` : 'Denied';
     case 'stop':
-      return 'Stopped the task';
+      return scope === 'chat' ? 'Stopped the answer' : 'Stopped the task';
     case 'answer':
       return 'Answered';
   }
+}
+
+/**
+ * The session a repair fix continues: the newest completed task or fix run in that folder by that
+ * agent, which already knows the code. Undefined when there is none (the fix starts a new session).
+ */
+export function repairSession(runs: readonly TaskRun[], folder: string, agent: string): string | undefined {
+  return [...runs].reverse().find((r) => (r.kind === 'task' || r.kind === 'fix') && r.folder === folder && r.agent === agent && r.status === 'completed' && !!r.sessionId)?.sessionId;
 }
 
 /** Cost already recorded for a session by earlier runs of this feature (0 for a new session). */

@@ -1,8 +1,9 @@
 import * as vscode from 'vscode';
 import type { Decision } from '../core/agent';
-import { summarizeInput, type ActivityEntry, type Coordinator, type PendingRequest } from '../core/coordinator';
+import type { ActivityEntry, Coordinator } from '../core/coordinator';
 import type { Feature, Kodespace } from '../core/types';
 import { ACTIVE_STATUSES } from '../core/types';
+import { PANEL_CSS, requestView, TRANSCRIPT_JS, validDecision } from './chatView';
 import { STATUS_TEXT, progressText } from './trees';
 import { csp, nonce } from './ui';
 
@@ -33,27 +34,6 @@ type InMsg =
   | { type: 'openReport'; path: string };
 
 const str = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max;
-
-function validDecision(d: unknown): Decision | undefined {
-  if (!d || typeof d !== 'object') return undefined;
-  const o = d as Record<string, unknown>;
-  switch (o.type) {
-    case 'allow-once':
-    case 'allow-task':
-    case 'stop':
-      return { type: o.type };
-    case 'deny':
-      return o.message === undefined || o.message === '' ? { type: 'deny' } : str(o.message, 2000) ? { type: 'deny', message: o.message } : undefined;
-    case 'answer': {
-      if (!o.answers || typeof o.answers !== 'object' || Array.isArray(o.answers)) return undefined;
-      const entries = Object.entries(o.answers as Record<string, unknown>);
-      if (entries.length === 0 || entries.length > 20 || !entries.every(([k, v]) => str(k, 2000) && str(v, 4000) && v.trim() !== '')) return undefined;
-      return { type: 'answer', answers: Object.fromEntries(entries) as Record<string, string> };
-    }
-    default:
-      return undefined;
-  }
-}
 
 function validate(m: unknown): InMsg | undefined {
   if (!m || typeof m !== 'object') return undefined;
@@ -147,20 +127,6 @@ export function composerFor(f: Feature | undefined, busy: boolean, canFix: boole
   return { mode: 'disabled', placeholder: f.status === 'approved' ? 'Approved. Click Implement to start the work.' : 'Nothing to send in this state.', button: 'Send' };
 }
 
-function requestView(r: PendingRequest): Record<string, unknown> {
-  const base = { id: r.request.id, kind: r.request.kind, folder: r.folderAlias, agent: r.agent, label: r.label };
-  if (r.request.kind === 'question') return { ...base, questions: r.request.questions };
-  const input = r.request.input;
-  return {
-    ...base,
-    toolName: r.request.toolName,
-    summary: summarizeInput(input),
-    input: JSON.stringify(input, null, 2).slice(0, 20000),
-    reason: r.request.reason,
-    isEdit: ['Edit', 'Write', 'MultiEdit'].includes(r.request.toolName) && typeof input.file_path === 'string',
-  };
-}
-
 const DRAFT = '__draft__';
 
 /**
@@ -187,16 +153,22 @@ export class FeaturePanel {
   }
 
   /** Opens a new, empty chat. The feature is created when the user sends the description. */
-  static showDraft(deps: PanelDeps): FeaturePanel {
-    const existing = FeaturePanel.panels.get(DRAFT);
-    if (existing) {
-      existing.panel.reveal();
-      return existing;
+  static showDraft(deps: PanelDeps, prefill?: string): FeaturePanel {
+    let p = FeaturePanel.panels.get(DRAFT);
+    if (p) p.panel.reveal();
+    else {
+      p = new FeaturePanel(FeaturePanel.createPanel(), deps, undefined);
+      FeaturePanel.panels.set(DRAFT, p);
     }
-    const p = new FeaturePanel(FeaturePanel.createPanel(), deps, undefined);
-    FeaturePanel.panels.set(DRAFT, p);
+    // A description to edit before sending (for example from a chat).
+    if (prefill) {
+      p.prefill = prefill;
+      p.post({ type: 'prefill', text: prefill });
+    }
     return p;
   }
+
+  private prefill: string | undefined;
 
   private static createPanel(): vscode.WebviewPanel {
     return vscode.window.createWebviewPanel('kodeS.feature', 'Kode-S: New feature', vscode.ViewColumn.Active, {
@@ -267,7 +239,7 @@ export class FeaturePanel {
     const co = this.deps.co;
     if (!this.featureId) {
       const notSetUp = (await this.deps.foldersNotSetUp?.().catch(() => [])) ?? [];
-      this.post({ type: 'state', draft: true, feature: null, spec: null, composer: composerFor(undefined, false, false), defaultBudgetUsd: this.deps.defaultBudgetUsd(), busyElsewhere: !!co.activeFeatureId, notSetUp });
+      this.post({ type: 'state', draft: true, feature: null, spec: null, composer: composerFor(undefined, false, false), defaultBudgetUsd: this.deps.defaultBudgetUsd(), busyElsewhere: !!co.activeFeatureId, notSetUp, prefill: this.prefill });
       return;
     }
     const f = await co.getFeature(this.featureId);
@@ -294,7 +266,7 @@ export class FeaturePanel {
       busyElsewhere: !!co.activeFeatureId && !busy,
       canFix,
       composer: composerFor(f, busy, canFix),
-      requests: co.pendingRequests().filter((r) => r.featureId === f.id).map(requestView),
+      requests: co.pendingRequests().filter((r) => r.ownerId === f.id).map(requestView),
     });
   }
 
@@ -371,12 +343,12 @@ export class FeaturePanel {
         }
         case 'decide': {
           // Only this feature's pending requests can be decided from its chat.
-          const pending = this.deps.co.pendingRequests().find((r) => r.request.id === m.requestId && r.featureId === id);
+          const pending = this.deps.co.pendingRequests().find((r) => r.request.id === m.requestId && r.ownerId === id);
           if (pending) this.deps.co.decide(m.requestId, m.decision);
           break;
         }
         case 'previewDiff':
-          if (this.deps.co.pendingRequests().some((r) => r.request.id === m.requestId && r.featureId === id)) await a.previewRequest(m.requestId);
+          if (this.deps.co.pendingRequests().some((r) => r.request.id === m.requestId && r.ownerId === id)) await a.previewRequest(m.requestId);
           break;
         case 'setAgent':
           await this.deps.co.setTaskAgent(id, m.taskId, m.agent);
@@ -410,56 +382,7 @@ export function html(webview: vscode.Webview, n: string): string {
 <meta http-equiv="Content-Security-Policy" content="${csp(webview, n)}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style nonce="${n}">
-  html, body { height: 100%; }
-  body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); padding: 0; margin: 0; display: flex; flex-direction: column; }
-  header { padding: 10px 16px 0; border-bottom: 1px solid var(--vscode-panel-border); background: var(--vscode-editor-background); }
-  h1 { font-size: 1.25em; margin: 0 0 2px; } h2 { font-size: 1.05em; margin: 16px 0 6px; } h3 { font-size: 1em; margin: 12px 0 4px; }
-  .meta { opacity: .85; font-size: .92em; } .reason { margin-top: 4px; color: var(--vscode-editorWarning-foreground); white-space: pre-wrap; }
-  .steps { display: flex; gap: 4px; margin: 8px 0 6px; flex-wrap: wrap; }
-  .step { font-size: .85em; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--vscode-panel-border); opacity: .6; }
-  .step.done { opacity: .9; } .step.done::before { content: '✓ '; }
-  .step.now { opacity: 1; border-color: var(--vscode-focusBorder); font-weight: 600; }
-  .step.err { opacity: 1; border-color: var(--vscode-testing-iconFailed); color: var(--vscode-testing-iconFailed); }
-  .actions { margin: 6px 0; display: flex; gap: 6px; flex-wrap: wrap; }
-  button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 5px 12px; cursor: pointer; border-radius: 2px; font: inherit; }
-  button:hover { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); }
-  button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-secondaryBackground)); }
-  button.opt:hover { background: var(--vscode-list-hoverBackground, transparent); }
-  button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
-  button.opt { background: transparent; color: var(--vscode-foreground); border: 1px solid var(--vscode-panel-border); text-align: left; }
-  button.opt.sel { border-color: var(--vscode-focusBorder); background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
-  button:disabled { opacity: .5; cursor: default; }
-  .tabs { display: flex; gap: 2px; } .tab { background: transparent; color: var(--vscode-foreground); border-bottom: 2px solid transparent; border-radius: 0; }
-  .tab.active { border-bottom-color: var(--vscode-focusBorder); font-weight: 600; }
-  main { flex: 1; overflow: auto; padding: 8px 16px; }
-  section[hidden] { display: none; }
-  table { border-collapse: collapse; width: 100%; } td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--vscode-panel-border); vertical-align: top; }
-  code, pre { font-family: var(--vscode-editor-font-family); font-size: .95em; } pre { white-space: pre-wrap; word-break: break-word; background: var(--vscode-textCodeBlock-background); padding: 6px; margin: 4px 0; max-height: 320px; overflow: auto; }
-  .ok { color: var(--vscode-testing-iconPassed); } .bad { color: var(--vscode-testing-iconFailed); } .muted { opacity: .7; }
-  .pill { padding: 0 6px; border-radius: 8px; border: 1px solid var(--vscode-panel-border); font-size: .85em; margin-left: 4px; }
-  .files { margin-top: 4px; font-size: .92em; }
-  select, input, textarea { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); font: inherit; padding: 4px; }
-  /* chat */
-  .msg { margin: 8px 0; display: flex; } .msg.user { justify-content: flex-end; }
-  .bubble { max-width: 85%; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
-  .user .bubble { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-  .claude .bubble { background: var(--vscode-editorWidget-background); border: 1px solid var(--vscode-panel-border); }
-  .who { font-size: .8em; opacity: .7; margin-bottom: 2px; }
-  .sys { text-align: center; font-size: .88em; opacity: .85; margin: 6px 0; }
-  .sys.req { color: var(--vscode-editorWarning-foreground); } .sys.err { color: var(--vscode-testing-iconFailed); }
-  .tool { font-family: var(--vscode-editor-font-family); font-size: .85em; opacity: .75; margin: 1px 0 1px 12px; white-space: pre-wrap; word-break: break-word; max-height: 6.5em; overflow: hidden; }
-  .tool .k { opacity: .7; margin-right: 6px; }
-  .card { border: 1px solid var(--vscode-focusBorder); border-radius: 6px; padding: 10px 12px; margin: 10px 0; background: var(--vscode-editorWidget-background); }
-  .card.c-warn { border-color: var(--vscode-editorWarning-foreground); } .card.c-bad { border-color: var(--vscode-testing-iconFailed); } .card.c-good { border-color: var(--vscode-testing-iconPassed); }
-  .card h3 { margin-top: 0; } .opts { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
-  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
-  details > summary { cursor: pointer; opacity: .8; }
-  footer { border-top: 1px solid var(--vscode-panel-border); padding: 8px 16px 10px; background: var(--vscode-editor-background); }
-  footer textarea { width: 100%; box-sizing: border-box; min-height: 3.2em; max-height: 12em; resize: vertical; }
-  footer .row { justify-content: space-between; } footer .hint { font-size: .85em; opacity: .7; }
-  .welcome { max-width: 640px; margin: 24px auto; line-height: 1.5; }
-  .welcome ol { padding-left: 1.2em; }
-  .right { margin-left: auto; align-self: center; } .flat { margin: 0; } .w6 { width: 6em; } .full { width: 100%; box-sizing: border-box; } .grow { flex: 1; min-width: 200px; }
+${PANEL_CSS}
 </style></head>
 <body>
 <header>
@@ -485,17 +408,8 @@ export function html(webview: vscode.Webview, n: string): string {
 (function () {
   const vscode = acquireVsCodeApi();
   let state = null; let entries = []; let live = ''; let liveLabel = '';
-  const answers = {}; // requestId -> { question: [labels] }
-  const others = {};  // requestId -> { question: text }
-  const $ = (id) => document.getElementById(id);
-  function el(tag, attrs, ...kids) {
-    const e = document.createElement(tag);
-    for (const [k, v] of Object.entries(attrs || {})) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v); }
-    for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid instanceof Node ? kid : String(kid));
-    return e;
-  }
-  const send = (type, extra) => vscode.postMessage(Object.assign({ type }, extra || {}));
-  const money = (n) => '$' + (n || 0).toFixed(2);
+  const SCOPE = 'task';
+${TRANSCRIPT_JS}
 
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => showTab(t.dataset.tab)));
   function showTab(name) {
@@ -520,6 +434,7 @@ export function html(webview: vscode.Webview, n: string): string {
   }
   $('sendBtn').addEventListener('click', submit);
   let noProofTouched = false;
+  let prefilled = false;
   $('noProof').addEventListener('change', () => { noProofTouched = true; renderChat(); });
   $('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
 
@@ -534,6 +449,7 @@ export function html(webview: vscode.Webview, n: string): string {
     if (state.draft && !$('budget').value) $('budget').value = state.defaultBudgetUsd;
     // Folders without commands can't be proven, so the draft starts without proof (until the user changes it).
     if (state.draft && !noProofTouched) $('noProof').checked = (state.notSetUp || []).length > 0;
+    if (state.draft && state.prefill && !prefilled && !$('input').value) { $('input').value = state.prefill; prefilled = true; }
     $('hint').textContent = state.draft && state.busyElsewhere ? 'Another feature is running. Kode-S runs one feature at a time.' : 'Enter to send · Shift+Enter for a new line';
   }
 
@@ -592,22 +508,6 @@ export function html(webview: vscode.Webview, n: string): string {
   }
 
   // ---- chat transcript
-  const STEP_KINDS = ['tool', 'tool-result', 'skill', 'command', 'output', 'cost'];
-  function entryNode(e) {
-    if (e.kind === 'user') return el('div', { class: 'msg user' }, el('div', { class: 'bubble' }, e.text));
-    if (e.kind === 'text') {
-      const long = e.text.length > 900;
-      const body = long ? el('details', {}, el('summary', {}, e.text.slice(0, 300).replace(/\\s+/g, ' ') + '…'), el('pre', {}, e.text)) : e.text;
-      return el('div', { class: 'msg claude' }, el('div', { class: 'bubble' }, el('div', { class: 'who' }, 'Claude' + (e.label ? ' · ' + e.label : '')), body));
-    }
-    if (STEP_KINDS.includes(e.kind)) {
-      if (!$('showSteps').checked && e.kind !== 'command') return null;
-      return el('div', { class: 'tool' }, el('span', { class: 'k' }, e.kind === 'tool' ? '▸' : e.kind === 'tool-result' ? '↳' : e.kind === 'cost' ? '$' : e.kind === 'command' ? '⚑' : '·'), e.text);
-    }
-    if (e.kind === 'request') return el('div', { class: 'sys req' }, '⚠ ' + e.text);
-    if (e.kind === 'error') return el('div', { class: 'sys err' }, e.text);
-    return el('div', { class: 'sys' }, '— ' + e.text + ' —');
-  }
   function renderChat() {
     const chat = $('chat'); chat.textContent = '';
     if (state && state.draft) {
@@ -661,66 +561,6 @@ export function html(webview: vscode.Webview, n: string): string {
     for (const r of (state && state.requests) || []) root.append(r.kind === 'question' ? questionCard(r) : permissionCard(r));
     scrollDown(false);
   }
-  function questionCard(r) {
-    answers[r.id] = answers[r.id] || {}; others[r.id] = others[r.id] || {};
-    const card = el('div', { class: 'card c-warn' }, el('h3', {}, 'Claude asks' + (r.label ? ' · ' + r.label : '')));
-    const submitBtn = el('button', { onclick: () => {
-      const out = {};
-      for (const q of r.questions) {
-        const picked = (answers[r.id][q.question] || []).map((l) => l === '__other__' ? (others[r.id][q.question] || '').trim() : l).filter(Boolean);
-        out[q.question] = picked.join(', ');
-      }
-      send('decide', { requestId: r.id, decision: { type: 'answer', answers: out } });
-    } }, 'Send answers');
-    const ready = () => r.questions.every((q) => (answers[r.id][q.question] || []).some((l) => l !== '__other__' || (others[r.id][q.question] || '').trim()));
-    const sync = () => { submitBtn.disabled = !ready(); };
-    for (const q of r.questions) {
-      card.append(el('p', {}, el('b', {}, q.header ? q.header + ': ' : ''), q.question, q.multiSelect ? el('span', { class: 'muted' }, ' (choose one or more)') : ''));
-      const opts = el('div', { class: 'opts' });
-      const choose = (label, b) => {
-        let cur = answers[r.id][q.question] || [];
-        if (q.multiSelect) cur = cur.includes(label) ? cur.filter((x) => x !== label) : cur.concat(label);
-        else cur = [label];
-        answers[r.id][q.question] = cur;
-        opts.querySelectorAll('button.opt').forEach((o) => o.classList.toggle('sel', cur.includes(o.dataset.label)));
-        otherBox.hidden = !cur.includes('__other__');
-        sync();
-      };
-      for (const o of q.options) {
-        const b = el('button', { class: 'opt', 'data-label': o.label }, el('b', {}, o.label), o.description ? el('span', { class: 'muted' }, ' — ' + o.description) : '');
-        b.addEventListener('click', () => choose(o.label, b));
-        opts.append(b);
-      }
-      const ob = el('button', { class: 'opt', 'data-label': '__other__' }, 'Other…');
-      ob.addEventListener('click', () => choose('__other__', ob));
-      opts.append(ob);
-      const otherBox = el('input', { type: 'text', placeholder: 'Your answer', hidden: true, class: 'full' });
-      otherBox.addEventListener('input', () => { others[r.id][q.question] = otherBox.value; sync(); });
-      card.append(opts, otherBox);
-      const cur = answers[r.id][q.question] || [];
-      opts.querySelectorAll('button.opt').forEach((o) => o.classList.toggle('sel', cur.includes(o.dataset.label)));
-      if (cur.includes('__other__')) { otherBox.hidden = false; otherBox.value = others[r.id][q.question] || ''; }
-    }
-    sync();
-    card.append(el('div', { class: 'row' }, submitBtn, el('button', { class: 'secondary', onclick: () => send('decide', { requestId: r.id, decision: { type: 'deny', message: 'The user declined to answer. Continue with your best judgment and state your assumptions.' } }) }, 'Skip')));
-    return card;
-  }
-  function permissionCard(r) {
-    const deny = el('input', { type: 'text', placeholder: 'Optional: tell Claude what to do instead', class: 'grow' });
-    const decide = (decision) => send('decide', { requestId: r.id, decision });
-    return el('div', { class: 'card c-warn' },
-      el('h3', {}, 'Permission needed · ' + r.toolName + (r.label ? ' · ' + r.label : '')),
-      el('div', {}, el('code', {}, r.summary || r.toolName)),
-      el('div', { class: 'muted' }, 'Folder ' + r.folder + ' · agent ' + r.agent + ' · ' + r.reason),
-      el('details', {}, el('summary', {}, 'Full input'), el('pre', {}, r.input)),
-      el('div', { class: 'row' },
-        el('button', { onclick: () => decide({ type: 'allow-once' }) }, 'Allow once'),
-        el('button', { class: 'secondary', onclick: () => decide({ type: 'allow-task' }) }, 'Allow for this task'),
-        r.isEdit ? el('button', { class: 'secondary', onclick: () => send('previewDiff', { requestId: r.id }) }, 'View diff') : null,
-        el('button', { class: 'secondary', onclick: () => decide({ type: 'stop' }) }, 'Stop task')),
-      el('div', { class: 'row' }, deny, el('button', { class: 'secondary', onclick: () => decide({ type: 'deny', message: deny.value }) }, 'Deny')));
-  }
-
   // ---- the next-step card at the end of the chat
   function renderNext() {
     const root = $('next'); root.textContent = '';
@@ -808,7 +648,7 @@ export function html(webview: vscode.Webview, n: string): string {
       s.tasks.map((t) => {
         const ag = state.agents[t.agent];
         const sel = el('select', { disabled: !editable, onchange: (e) => send('setAgent', { taskId: t.id, agent: e.target.value }) },
-          Object.keys(state.agents).filter((n) => n !== 'planner' && n !== 'diagnoser' || n === t.agent).map((n) => { const o = el('option', { value: n }, n); if (n === t.agent) o.selected = true; return o; }));
+          Object.keys(state.agents).filter((n) => !['planner', 'diagnoser', 'assistant'].includes(n) || n === t.agent).map((n) => { const o = el('option', { value: n }, n); if (n === t.agent) o.selected = true; return o; }));
         const files = (t.files || []).length
           ? el('div', { class: 'files' }, el('span', { class: 'muted' }, 'Starts from: '), (t.files || []).map((x) => el('div', {}, el('code', {}, x.path + (x.lines ? ':' + x.lines : '')), x.new ? el('span', { class: 'pill' }, 'new') : null, x.why ? el('span', { class: 'muted' }, ' — ' + x.why) : null)))
           : null;
@@ -875,6 +715,7 @@ export function html(webview: vscode.Webview, n: string): string {
       renderHeader(); renderComposer(); renderPending(); renderNext(); renderSpec(); renderResult();
       if (wasDraft !== state.draft || !state.busy) renderChat();
     }
+    else if (m.type === 'prefill') { $('input').value = m.text; prefilled = true; $('input').focus(); }
     else if (m.type === 'activityAll') { entries = Array.isArray(m.entries) ? m.entries : []; live = ''; if (state) renderChat(); }
     else if (m.type === 'activity' && m.entry) addEntry(m.entry);
   });

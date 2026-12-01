@@ -4,12 +4,14 @@
 
 | Surface | Contents |
 | --- | --- |
-| **Activity bar: Kode-S** | View container with the four trees below. The title shows the open kodespace. |
+| **Activity bar: Kode-S** | View container with the five trees below. The title shows the open kodespace. |
 | **Folders** tree | One node per kodespace folder: alias, path, setup state (✓ ready / ⚠ no test report / ✗ not set up), and a `.claude` badge when the folder has its own `CLAUDE.md` or `.claude/` configuration. Expanding a folder shows a *Set up commands…* step until the setup is ready, a *Claude configuration* group with its skills, commands and subagents, and then the folder's files and subfolders as the Explorer lists them (folders first, `files.exclude` hidden), so folders outside the workspace can be browsed too. Entries are decorated as in the Explorer: Git status letters and colors (**M** modified, **U** untracked, **A** added, **R** renamed, **!** conflict), folders colored with a dot when they contain changes, dimmed gitignored entries, and a `path • Modified` tooltip. A folder outside Git gets no change letters, and entries its `.gitignore` lists are dimmed. Clicking a file opens it. Directories are read when expanded and refresh when files are created or deleted, including by Claude. Title actions: Add folder, Add open workspace folders, Refresh. Inline actions: Set up, Remove from kodespace. A changed file (in Git) has an inline **Open Changes** button, also first in its context menu: VS Code's diff editor with the last commit on the left (its old path for a rename, empty for a new file) and the file on disk, still editable, on the right, titled `name (HEAD ↔ Working Tree)`. File and folder context menu: Open Changes (changed files), Open to the Side (files), Reveal in File Explorer / Finder, Copy Path. |
-| **Agents** tree | One node per agent profile: name, model, effort and role (planner, diagnoser, or used by N tasks). Actions: Add agent, Edit, Duplicate, Delete (blocked while a spec uses it). |
+| **Agents** tree | One node per agent profile: name, model, effort and role (planner, diagnoser, chats, or used by N tasks). Actions: Add agent, Edit, Duplicate, Delete (blocked for the planner, diagnoser and assistant, and while a spec uses it). |
 | **Features** tree | Groups *Active*, *Needs you* (awaiting approval, blocked, failed) and *Done*. Each feature shows its status icon, progress text and cost so far. Expanding it shows tasks (done / running / pending) and proofs (passed / failed / not run). Inline and context actions: *Cancel feature* on every unfinished feature (a running one stops; a cancelled one moves to *Done* and can still be continued or re-planned), and *Fix failures* only where Fix can run. The feature chat offers *Cancel feature* in its header and on the *Stopped* / *Nothing to build* card. |
-| **Requests** tree | Pending agent requests first, then recent history. The view badge shows the pending count. |
+| **Chats** tree | The kodespace's chats, newest first: title, cost, when last used, and whether the chat may run commands or edit. A spinner and *answering* while Claude answers, with an inline Stop. Title action: Ask Kode-S (`+`). Context menu: Rename, Delete. |
+| **Requests** tree | Pending agent requests first, then recent history, from features and chats (chat requests are marked *chat*). Paths show as `alias/path`. The view badge shows the pending count. |
 | **Feature chat** (webview) | One panel per feature with the tabs **Chat**, **Spec sheet** and **Result**. A stage bar (Describe → Plan → Approve spec → Implement → Prove → Done) shows where the feature is and highlights the approval gate. The Chat tab is the conversation and the live activity: your messages, Claude's messages as they stream, tool steps, Claude's questions and permission requests (answered with buttons in place), and a card for the next step. A message box at the bottom does what the state allows: describe the feature, ask for changes to the spec sheet, or describe what to fix. |
+| **Chat** (webview) | One panel per chat: the conversation with Claude about the folders, with no spec, approval or proof. The header has the chat's settings: the agent (default `assistant`), the working folder (whose `CLAUDE.md` loads and whose declared commands may run), **Allow commands**, **Allow edits (you approve each)**, the budget, **Turn into feature…** and **Stop** while Claude answers. Answers appear as Claude writes them; file references such as `src/cart.ts:12` open the file at that line. Questions and permission requests are answered in place, as in the feature chat (*Allow for this chat*, *View diff*, *Stop answer*). |
 | **Agent form** (webview) | One form to add or edit an agent: name, model (from the runtime's list, or any model ID), reasoning effort, description, instructions, budget and time limit |
 | **Folder setup panel** (webview) | Form for reviewing and editing a folder's commands |
 | **Status bar** | `$(beaker) Kode-S: implementing 2/3 · $0.84`; `$(bell) 1 request` when Claude is waiting, and clicking it opens the request; `$(key) Kode-S: not connected` until credentials are set |
@@ -24,7 +26,7 @@ Product wording follows Anthropic's branding rules: the agent is called "Claude"
    - **Amazon Bedrock / Google Vertex AI / Microsoft Foundry**: a short form for region, project or resource; the existing cloud credentials on the machine are used.
 
    **Kode-S: Change Credentials** and **Kode-S: Remove API Key** are always available.
-2. **Kodespace.** **Create kodespace** asks for a name and offers the open workspace folders as checkboxes. **Add folder** accepts any other local folder and suggests an alias. A new kodespace starts with the `planner`, `coder` and `diagnoser` agents, using the defaults from settings.
+2. **Kodespace.** **Create kodespace** asks for a name and offers the open workspace folders as checkboxes. **Add folder** accepts any other local folder and suggests an alias. A new kodespace starts with the `planner`, `coder` and `diagnoser` agents, using the defaults from settings, and the `assistant` for chats (at medium effort).
 3. **Agents.** **Add agent** or **Edit** (the pencil on an agent) opens the agent form with every field on one page:
    - name and a one-line description (the `planner` and `diagnoser` keep their names; their model and effort can change);
    - model, from the models the runtime reports (↻ asks again), or *Other model ID…*;
@@ -47,7 +49,17 @@ Product wording follows Anthropic's branding rules: the agent is called "Claude"
 9. **Permission request.** The chat shows a card with the tool and its input (full input on demand), the folder, the agent and why a request was needed (for example "not a declared command" or "outside the task folder"). Buttons: *Allow once*, *Allow for this task*, *View diff* (for edits), *Stop task*, and *Deny* with an optional message to Claude. A notification with **Review** also opens the modal dialog with the same choices; closing either leaves the request pending.
 10. **Verification.** The status reads *verifying*. Each command and proof appears in the chat with its result.
 11. **Result.** The Result tab lists each criterion with its proofs, the test IDs and their statuses, failure output, the repairs and fixes (diagnosis, strategy, your note, outcome), links to the stored reports, and the cost per run.
-12. **Failures: fix only the failure.** When proof fails, Kode-S first repairs automatically (up to three diagnose-and-fix cycles). Each repair is told to change only what the failing tests need. If it still fails, the chat shows a **Proof failed** card listing the failing tests, and the message box becomes **Fix**: describe what is wrong (optional) and Kode-S runs one targeted diagnosis and fix for exactly those failures, then proves once more. No task is re-implemented and no automatic cycles follow. **Continue** resumes unfinished tasks after a stop; **Re-plan…** changes the spec. When the budget ran out, **Raise budget and continue** appears.
+12. **Failures: fix only the failure.** When proof fails, Kode-S first repairs automatically (up to three diagnose-and-fix cycles by default; `kodeS.maxRepairCycles`, 0 for none). Each repair is told to change only what the failing tests need. If it still fails, the chat shows a **Proof failed** card listing the failing tests, and the message box becomes **Fix**: describe what is wrong (optional) and Kode-S runs one targeted diagnosis and fix for exactly those failures, then proves once more. No task is re-implemented and no automatic cycles follow. **Continue** resumes unfinished tasks after a stop; **Re-plan…** changes the spec. When the budget ran out, **Raise budget and continue** appears.
+
+## Chats
+
+For everything that is not a feature: questions about the code, finding things, reviews, and small changes.
+
+1. **Ask Kode-S** (`+` in the Chats view, or the command) opens an empty chat with examples. **Ask Kode-S About This** on a folder or file in the Folders view, and **Ask Kode-S About Selection** in the editor, open one with the reference (and the selected code) already typed, and that folder as the working folder.
+2. The first message gives Claude the folders, their project maps and their own Claude setup. Follow-ups continue the same session, so Claude remembers the conversation. If the session can't be continued (for example after a long break), a new one starts with the conversation so far.
+3. A chat **reads only** by default. **Allow commands** lets Claude run commands: the working folder's declared commands without asking, anything else after you allow it. **Allow edits** lets Claude change files in any kodespace folder, each edit only after you allow it (with **View diff**). Claude is told when these change. While a feature runs, a chat can only read, and while a chat that may act is answering, no feature starts.
+4. **Turn into feature…** opens New Feature with what you asked and Claude's last answer as the description, to edit and send.
+5. Chats are saved with the kodespace. The budget per chat defaults to `kodeS.chatBudgetUsd`; when it is spent, raise it in the header to continue.
 
 ## Commands
 
@@ -56,6 +68,7 @@ All are prefixed `Kode-S:`:
 - Setup: `Connect to Claude`, `Change Credentials`, `Remove API Key`, `Check Setup`
 - Kodespace: `Create Kodespace`, `Open Kodespace` (the saved kodespaces, plus Create, Import from File and Show Where Kodespaces Are Saved), `Import Kodespace from File`, `Close Kodespace`, `Delete Kodespace`, `Show Where Kodespaces Are Saved`, `Add Folder`, `Set Up Folder`, `Add Agent`, `Edit Agent`
 - Feature: `New Feature`, `Open Feature`, `Show Activity`, `Approve Spec`, `Implement`, `Continue`, `Fix Failures`, `Cancel Feature`, `Re-plan`
+- Chat: `Ask Kode-S`, `Open Chat`, `Ask Kode-S About Selection` (and, in the views, Ask Kode-S About This, Rename Chat, Delete Chat, Stop Answer)
 - Other: `Show Requests`, `Show Log`
 
 ## Settings
@@ -66,6 +79,8 @@ All are prefixed `Kode-S:`:
 | `kodeS.defaultModel` | `claude-opus-5-5` | Model given to newly created agents (D5) |
 | `kodeS.defaultEffort` | `high` | Effort given to newly created agents |
 | `kodeS.featureBudgetUsd` | `10` | Default budget per feature |
+| `kodeS.chatBudgetUsd` | `2` | Default budget per chat |
+| `kodeS.maxRepairCycles` | `3` | Automatic repair cycles per approval when proof fails (0 to 10; 0 turns automatic repair off, Fix still works). A rejected repeated strategy counts as a cycle. |
 | `kodeS.taskTimeoutMinutes` | `60` | Default active work per task run for agents without their own limit; time waiting on the user is not counted |
 
 Model and effort used by a run always come from that run's agent profile in the kodespace. The two defaults only seed new agents.

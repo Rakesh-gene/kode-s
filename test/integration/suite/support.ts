@@ -10,11 +10,13 @@ export interface RunSpec {
   folder: string;
   otherFolders: string[];
   prompt: string;
-  mode: 'read-only' | 'write';
+  mode: 'read-only' | 'write' | 'chat';
+  chatAccess?: { commands: boolean; edits: boolean };
   allowedCommands: string[][];
   agent: { name: string; model: string; effort: string };
   maxBudgetUsd: number;
   resumeSessionId?: string;
+  role?: string;
 }
 export interface Ctl {
   spec: RunSpec;
@@ -28,10 +30,17 @@ export interface Api {
   coordinator: {
     getFeature(id: string): Promise<{ id: string; status: string; reason?: string; costUsd: number; runs: { costUsd: number; kind: string }[]; approval?: unknown; skipProof?: boolean; proof?: { passed: boolean; proofs: { kind: string; passed: boolean }[] } } | undefined>;
     readSpec(id: string): Promise<{ spec?: { title: string; tasks: { id: string; agent: string }[]; proofs: unknown[] } }>;
-    pendingRequests(): { request: { id: string; kind: string; toolName?: string; input?: unknown }; state: string }[];
+    pendingRequests(): { request: { id: string; kind: string; toolName?: string; input?: unknown }; state: string; ownerId: string; ownerKind: string }[];
     allRequests(): { request: { id: string }; state: string; decision?: Decision }[];
     decide(id: string, d: Decision): boolean;
     activeFeatureId: string | undefined;
+  };
+  chats: {
+    list(): Promise<{ id: string; title: string; costUsd: number; sessionId?: string; access: { commands: boolean; edits: boolean } }[]>;
+    get(id: string): Promise<{ id: string; title: string; costUsd: number; sessionId?: string; focus?: string; access: { commands: boolean; edits: boolean } } | undefined>;
+    transcript(id: string): Promise<{ kind: string; text: string }[]>;
+    isRunning(id: string): boolean;
+    runningIds(): string[];
   };
   credentials: { isConnected(): boolean; hasApiKey(): boolean; load(): Promise<void>; env(): Record<string, string> | undefined };
   kodespace: {

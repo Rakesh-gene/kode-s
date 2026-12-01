@@ -10,7 +10,7 @@ const api = path.join(root, 'api');
 const web = path.join(root, 'web');
 const storage = path.join(root, 'storage');
 
-function runSpec(mode: 'read-only' | 'write', extra: Partial<AgentRunSpec> = {}): AgentRunSpec {
+function runSpec(mode: AgentRunSpec['mode'], extra: Partial<AgentRunSpec> = {}): AgentRunSpec {
   return {
     folder: web,
     otherFolders: [api],
@@ -108,6 +108,26 @@ describe('ClaudeAdapter options', () => {
     expect(serialized).not.toContain(KEY);
   });
 
+  it('chat runs read only by default; commands and edits add only their tools, and nothing is accepted without asking', () => {
+    const reading = buildOptions(runSpec('chat'), cfg, { abortController: ac, canUseTool });
+    expect(reading.permissionMode).toBe('default');
+    expect(reading.tools).toEqual(['Read', 'Glob', 'Grep', 'AskUserQuestion', 'Skill']);
+    expect(reading.allowedTools).toEqual(['Read', 'Glob', 'Grep', 'Skill']);
+    expect(reading.hooks).toBeUndefined();
+    expect(reading.additionalDirectories).toEqual([api]);
+
+    const commands = buildOptions(runSpec('chat', { chatAccess: { commands: true, edits: false } }), cfg, { abortController: ac, canUseTool });
+    expect(commands.tools).toEqual(['Read', 'Glob', 'Grep', 'AskUserQuestion', 'Skill', 'Bash']);
+    expect(commands.allowedTools).toEqual(['Read', 'Glob', 'Grep', 'Skill', 'Bash(npm run build)', 'Bash(npm test -- --reporter=json --outputFile=reports/tests.json)']);
+
+    const edits = buildOptions(runSpec('chat', { chatAccess: { commands: false, edits: true } }), cfg, { abortController: ac, canUseTool });
+    expect(edits.tools).toEqual(['Read', 'Glob', 'Grep', 'AskUserQuestion', 'Skill', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+    // Edits are never pre-approved, in any folder, and storage stays off limits.
+    expect(edits.permissionMode).toBe('default');
+    expect(edits.allowedTools).toEqual(['Read', 'Glob', 'Grep', 'Skill']);
+    expect(edits.disallowedTools).toEqual([`Read(${ruleRoot(storage)}/**)`, `Edit(${ruleRoot(storage)}/**)`]);
+  });
+
   it('resume, executable and rule helpers', () => {
     const o = buildOptions(runSpec('write', { resumeSessionId: 'sess-9' }), cfg, { abortController: ac, canUseTool, exe: '/usr/bin/claude' });
     expect(o.resume).toBe('sess-9');
@@ -177,6 +197,26 @@ describe('ClaudeAdapter runs (recorded streams)', () => {
     expect(decisions[1]).toEqual({ behavior: 'deny', message: 'Use the migration script instead' });
     // updatedPermissions is never returned (it would write .claude/settings.local.json).
     expect(JSON.stringify(decisions)).not.toContain('updatedPermissions');
+  });
+
+  it('a chat edit says it needs approval, in any kodespace folder; outside them it says so', async () => {
+    const { fn } = recorded(async function* (opts) {
+      yield init;
+      const signal = new AbortController().signal;
+      await opts.canUseTool!('Edit', { file_path: path.join(api, 'x.ts') }, { signal, toolUseID: '1' } as never);
+      await opts.canUseTool!('Write', { file_path: path.join(root, 'elsewhere', 'y.ts') }, { signal, toolUseID: '2' } as never);
+      yield result(0.1);
+    });
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn }).start(runSpec('chat', { chatAccess: { commands: false, edits: true } }));
+    const reqs: AgentRequest[] = [];
+    void (async () => {
+      for await (const req of run.requests) {
+        reqs.push(req);
+        run.decide(req.id, { type: 'allow-once' });
+      }
+    })();
+    await run.result;
+    expect(reqs.map((r) => r.kind === 'permission' && r.reason)).toEqual(['a chat edit: you approve every edit', 'an edit outside the kodespace folders']);
   });
 
   it('answers questions keyed by question text', async () => {

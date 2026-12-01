@@ -43,6 +43,17 @@ describe a feature → Claude plans a spec (OpenSpec) → you approve it
 5. Run **Kode-S: New Feature** and describe what you want. Answer Claude's questions, review the spec sheet, click **Approve spec**, then **Implement**.
 6. Follow the work in the chat. Answer permission requests there. When the proof passes, the changes are in your folders and in Source Control.
 
+For questions and small changes, use **Ask Kode-S** instead (see below).
+
+## Ask Kode-S
+
+Not everything is a feature. **Ask Kode-S** (`+` in the **Chats** view) opens a chat about your kodespace folders: how sign-in works across the API and the web app, where the order total is calculated, what a change would involve, or a review of a file. There is no spec, approval or proof. **Ask Kode-S About This** on a folder or file in the Folders view, and **Ask Kode-S About Selection** in the editor, start a chat about it.
+
+- Claude reads only, unless you tick **Allow commands** (your declared commands run; anything else asks) or **Allow edits** (every edit asks, with a diff).
+- File references in answers, such as `src/cart.ts:12`, open the file at that line.
+- Follow-up messages continue the conversation. Chats are saved with the kodespace and listed in the Chats view.
+- When the answer turns into real work, **Turn into feature…** starts New Feature from the chat, to plan, approve, implement and prove it.
+
 ## How proof works
 
 Each acceptance criterion in a spec names its proof:

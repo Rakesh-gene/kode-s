@@ -1,5 +1,13 @@
 import type { Effort, RunUsage } from './types';
 
+/** What a chat may do beyond reading. Both are off by default. */
+export interface ChatAccess {
+  /** Run commands: the focus folder's declared commands without asking, others with approval. */
+  commands: boolean;
+  /** Edit files in any kodespace folder, each edit with approval. */
+  edits: boolean;
+}
+
 /** The interface the Coordinator uses. It keeps Claude SDK types out of the rest of the code. */
 export interface AgentAdapter {
   start(run: AgentRunSpec): AgentRun;
@@ -11,7 +19,13 @@ export interface AgentRunSpec {
   folder: string;
   otherFolders: string[];
   prompt: string;
-  mode: 'read-only' | 'write';
+  /**
+   * read-only: planning and diagnosis. write: a task or fix in its own folder (edits accepted there).
+   * chat: a conversation; what it may do beyond reading is `chatAccess`, and every edit asks.
+   */
+  mode: 'read-only' | 'write' | 'chat';
+  /** For `chat` runs: whether commands and edits are allowed (both ask unless pre-approved). */
+  chatAccess?: ChatAccess;
   allowedCommands: string[][];
   agent: { name: string; model: string; effort: Effort; instructions?: string };
   maxBudgetUsd: number;

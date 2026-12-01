@@ -22,7 +22,13 @@ export interface Kodespace {
   agents: Record<string, AgentProfile>;
 }
 
-export const ROLE_AGENTS = { planner: 'planner', coder: 'coder', diagnoser: 'diagnoser' } as const;
+export const ROLE_AGENTS = { planner: 'planner', coder: 'coder', diagnoser: 'diagnoser', assistant: 'assistant' } as const;
+
+/** Agents Kode-S itself uses for a role: they keep their names, can't be deleted and are not assigned to tasks. */
+export const FIXED_ROLE_AGENTS: readonly string[] = ['planner', 'diagnoser', 'assistant'];
+
+/** What each fixed role agent is used for. */
+export const ROLE_PURPOSE: Record<string, string> = { planner: 'planning', diagnoser: 'repair diagnosis', assistant: 'chats' };
 
 // ---- Folder setup ----
 
@@ -157,7 +163,7 @@ export type FeatureStatus =
 
 export const ACTIVE_STATUSES: readonly FeatureStatus[] = ['planning', 'implementing', 'verifying', 'repairing'];
 
-export type RunKind = 'plan' | 'task' | 'diagnose' | 'fix';
+export type RunKind = 'plan' | 'task' | 'diagnose' | 'fix' | 'chat';
 export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'budget' | 'interrupted' | 'timeout';
 
 export interface TaskRun {

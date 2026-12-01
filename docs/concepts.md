@@ -43,6 +43,7 @@ Agents have roles:
 | Implementation | The agent named on each spec task (default `coder`) | Writes in the task's folder |
 | Repair diagnosis | `diagnoser` | Read-only |
 | Repair fix | The failing task's agent | Writes in that folder |
+| Chats | `assistant` (or another agent chosen in the chat) | Read-only unless the chat allows commands or edits, which ask (see [Chat](#chat)) |
 
 A new kodespace starts with the `planner`, `coder` and `diagnoser`, each with a description and role instructions: how to plan the gap and write provable criteria, how to keep a change in scope and write the required tests, and how to find a failure's root cause and propose the smallest fix. The texts are in `src/core/defaultAgents.ts`. Each one has a step-by-step workflow, a quality bar and the mistakes to avoid. They are ordinary agent fields, so the user can edit them. Existing kodespaces keep the texts they have.
 
@@ -141,6 +142,22 @@ A feature can be implemented without proof, for example while a folder has no bu
 
 Turning proof off removes the approval and drops the spec's proofs and added commands; the choice is part of what an approval binds. **Add proof** on an implemented feature turns proof back on and re-plans: every folder must be set up first, the tasks already done keep their IDs (so they are not run again), and the planner adds the proofs and any tasks for tests that are still missing. Then the feature is approved, implemented and proven as usual.
 
+## Chat
+
+A conversation with Claude about the kodespace folders, for everything that is not a feature: how the code works, where something is, what a change would involve, a review, or a small change made now. A chat has no spec, approval or proof, and is not listed under Features.
+
+| | Default | Can be turned on |
+| --- | --- | --- |
+| Reading and searching every kodespace folder | Yes | |
+| Running commands | No | **Allow commands**: the working folder's declared commands run without asking; anything else asks |
+| Editing files | No | **Allow edits**: in any kodespace folder, and every edit asks, with a diff |
+
+- The **working folder** (default: the first folder) is where Claude runs: its `CLAUDE.md` is loaded and its declared commands may run. Changing it starts a new session.
+- The **agent** is `assistant` by default, a role agent every kodespace has (kodespaces made before chats get it on their first chat). It answers from the code and cites `path:line`; references open in the editor.
+- A chat continues one Claude session across messages, and has its own **budget** (`kodeS.chatBudgetUsd`). The choice to allow commands or edits is told to Claude with the next message.
+- While a feature runs, chats can only read. While a chat that may run commands or edit files is answering, no feature starts, and only one such chat answers at a time.
+- **Turn into feature** starts New Feature with what was asked and Claude's last answer, when the work needs a plan and proof.
+
 ## Spec
 
 The plan Claude produces and the user approves:
@@ -182,6 +199,15 @@ Both go into the planning prompt, so the planner reads only the files it needs t
 
 One agent session, in one folder, for one task, for planning, or for one repair diagnosis. Kode-S records each run's session ID, status, cost and short handoff (the summary the agent leaves for later tasks). A finished task is never run again on Continue. An interrupted task resumes its session when the session is still available, and otherwise starts a new session told to complete the partial work.
 
+Agents never share a session. Each planning run, task and diagnosis starts its own, and what one run needs from another reaches it through the code on disk, the spec, the earlier tasks' handoffs and the project map. Sessions continue in these cases:
+
+| Run | Continues |
+| --- | --- |
+| Spec correction (Kode-S sends the spec back) | the planning session |
+| Continue after an interruption | the interrupted task's session |
+| Repair fix | the newest completed task or fix session in that folder by that agent, which already knows the code (a new session when there is none, or it has expired) |
+| A chat message | the chat's session |
+
 ## Proof
 
 After the tasks finish, Kode-S runs each folder's `verify` commands, then each proof command:
@@ -194,7 +220,7 @@ A source change during proof invalidates the result. A change after a pass marks
 
 ## Repair
 
-When proof fails, Claude first diagnoses the failure read-only, then a fix is applied, then proof runs again. Each cycle must try a different approach. The budget is three cycles per approval.
+When proof fails, Claude first diagnoses the failure read-only, then a fix is applied, then proof runs again. Each cycle must try a different approach; a diagnosis that repeats an earlier strategy is rejected without a fix and still counts as a cycle. The budget is three cycles per approval by default; `kodeS.maxRepairCycles` sets it from 0 to 10, and 0 turns automatic repair off (the feature fails at the first failed proof, and **Fix failures** still works).
 
 A repair targets only the failures of the last proof: the diagnosis and fix prompts list the failing commands and test IDs and say to make the smallest change that makes them pass, without re-implementing the feature, redoing other tasks, refactoring or touching unrelated files.
 

@@ -1,4 +1,6 @@
+import * as path from 'node:path';
 import type { Criterion, FolderSetup, Kodespace, ProofResult, RepairAttempt, Spec, SpecTask, CommandOutcome } from './types';
+import { FIXED_ROLE_AGENTS } from './types';
 import { extractJson } from './spec';
 import { SUPPORTED_REPORTS } from './reports';
 
@@ -109,7 +111,7 @@ function describeFolders(
 
 function describeAgents(ks: Kodespace): string {
   return Object.entries(ks.agents)
-    .filter(([name]) => name !== 'planner' && name !== 'diagnoser')
+    .filter(([name]) => !FIXED_ROLE_AGENTS.includes(name))
     .map(([name, a]) => `- ${name}: ${a.description ?? 'general coding'} (model ${a.model}, effort ${a.effort})`)
     .join('\n');
 }
@@ -389,9 +391,20 @@ export function parseDiagnosis(text: string): Diagnosis {
   return d;
 }
 
-export function fixPrompt(spec: Spec, d: Diagnosis, cycle: number, failures: string[] = [], note?: string, claude?: FolderConfigInfo): string {
+export function fixPrompt(
+  spec: Spec,
+  d: Diagnosis,
+  cycle: number,
+  failures: string[] = [],
+  note?: string,
+  claude?: FolderConfigInfo,
+  opts: { continued?: boolean } = {},
+): string {
   const claudeSection = folderClaudeSection(claude, 'write');
-  return `Repair ${cycle} for the feature "${spec.title}" in folder "${d.folder}". The feature is already implemented; only these failures remain.
+  const lead = opts.continued
+    ? `Kode-S ran the build and the required tests after your work above, and some failed. Repair ${cycle} for the feature "${spec.title}" in folder "${d.folder}": use what you already know about this code, but read the files again before you edit them, because later tasks or repairs may have changed them. Only these failures remain.`
+    : `Repair ${cycle} for the feature "${spec.title}" in folder "${d.folder}". The feature is already implemented; only these failures remain.`;
+  return `${lead}
 
 ## Failures to fix (only these)
 ${failures.map((l) => `- ${l}`).join('\n') || '- see the diagnosis'}
@@ -421,4 +434,66 @@ export function isRepeatedStrategy(strategy: string, previous: string[]): boolea
     const union = new Set([...a, ...b]).size;
     return union > 0 && inter / union >= 0.8;
   });
+}
+
+// ---------------------------------------------------------------- chats
+
+/** What a chat may do, as a short phrase ("read only", "run commands and edit files with approval"). */
+export function describeAccess(access: { commands: boolean; edits: boolean }): string {
+  if (access.commands && access.edits) return 'read, run commands and edit files (you approve every edit and every undeclared command)';
+  if (access.edits) return 'read and edit files (you approve every edit); no commands';
+  if (access.commands) return 'read and run commands (you approve every undeclared command); no edits';
+  return 'read only';
+}
+
+/** Kode-S's role text for a chat turn: replaces KODE_S_ROLE, and says what the chat may do now. */
+export function chatRole(access: { commands: boolean; edits: boolean }): string {
+  return [
+    'You are working inside Kode-S, a VS Code extension, in a chat with the user about the folders of their kodespace. A chat has no spec, tasks or proof: answer, explain, or make the change the user asks for.',
+    access.edits
+      ? 'Edits are allowed in this chat: you may change files in any kodespace folder, and the user approves every edit. Change only what the user asked for.'
+      : 'Edits are not allowed in this chat: do not try to change files. If the user wants a change, describe exactly what you would change, and tell them they can allow edits for this chat or start a feature.',
+    access.commands
+      ? "Commands are allowed in this chat: the working folder's declared commands run without asking, and anything else asks the user first. Never run anything destructive."
+      : 'Commands are not allowed in this chat: you cannot run commands.',
+    'If you are unsure what the user wants, ask with the AskUserQuestion tool rather than guessing.',
+  ].join('\n');
+}
+
+/** Put before a message when the chat's access changed since Claude was last told. */
+export function chatAccessNote(access: { commands: boolean; edits: boolean }): string {
+  return `(Kode-S: the user changed this chat's settings. From now on you may ${describeAccess(access)}.)`;
+}
+
+export interface ChatPromptInput {
+  ks: Kodespace;
+  setups: Record<string, FolderSetup | undefined>;
+  /** The working folder's alias. */
+  focus: string;
+  message: string;
+  contexts?: Record<string, string | undefined>;
+  configs?: Record<string, FolderConfigInfo | undefined>;
+  /** Earlier messages, when the previous session could not be resumed. */
+  history?: string;
+}
+
+/** The first message of a chat session: the folders, their maps and setup, then the user's message. */
+export function chatFirstPrompt(o: ChatPromptInput): string {
+  const folders = Object.entries(o.ks.folders).map(([alias, f]) => {
+    const lines = [`### ${alias}${alias === o.focus ? ' (working folder)' : ''}: ${f.path}`];
+    const cmds = Object.entries(o.setups[alias]?.commands ?? {});
+    if (cmds.length) lines.push(`- declared commands: ${cmds.map(([n, c]) => `"${n}" (\`${c.run.join(' ')}\`)`).join(', ')}`);
+    const cfg = o.configs?.[alias];
+    if (cfg?.claudeMd) lines.push(alias === o.focus ? '- its CLAUDE.md is loaded into this session: follow it' : `- read ${path.join(f.path, 'CLAUDE.md')} before you answer about or change this folder`);
+    if (cfg?.skills.length) lines.push(`- skills (load with the Skill tool when one covers the question):\n${helperLines(cfg.skills, cfg.skillInfo)}`);
+    if (o.contexts?.[alias]) lines.push('', o.contexts[alias]!);
+    return lines.join('\n');
+  });
+  return `You are in a chat about the folders of the kodespace "${o.ks.name}". The working folder is "${o.focus}". Every folder below is readable; use its project map to find your way, then read the files that matter.
+
+## Folders
+${folders.join('\n\n')}
+${o.history ? `\n## The conversation so far\nThe earlier session could not be resumed, so here is what was said (oldest first):\n${o.history}\n` : ''}
+## The user's message
+${o.message}`;
 }

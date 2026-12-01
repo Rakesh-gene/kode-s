@@ -94,6 +94,13 @@ export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extra
     options.permissionMode = 'default';
     options.tools = [...READ_ONLY_TOOLS];
     options.allowedTools = ['Read', 'Glob', 'Grep', 'Skill'];
+  } else if (spec.mode === 'chat') {
+    // A chat reads freely. Commands and edits are only available when the user allowed them,
+    // and then every edit, and every command that is not declared, asks the user.
+    const access = spec.chatAccess ?? { commands: false, edits: false };
+    options.permissionMode = 'default';
+    options.tools = [...READ_ONLY_TOOLS, ...(access.commands ? ['Bash'] : []), ...(access.edits ? EDIT_TOOLS : [])];
+    options.allowedTools = ['Read', 'Glob', 'Grep', 'Skill', ...(access.commands ? spec.allowedCommands.map(bashRule) : [])];
   } else {
     options.permissionMode = 'acceptEdits';
     options.allowedTools = spec.allowedCommands.map(bashRule);
@@ -115,7 +122,14 @@ export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extra
   return options;
 }
 
-function permissionReason(toolName: string, input: Record<string, unknown>, folder: string, blockedPath?: string, decisionReason?: string): string {
+function permissionReason(toolName: string, input: Record<string, unknown>, spec: AgentRunSpec, blockedPath?: string, decisionReason?: string): string {
+  const folder = spec.folder;
+  if (spec.mode === 'chat') {
+    const p = String(input.file_path ?? input.notebook_path ?? blockedPath ?? '');
+    const inKodespace = !p || [spec.folder, ...spec.otherFolders].some((f) => isInside(f, path.resolve(folder, p)));
+    if (EDIT_TOOLS.includes(toolName)) return inKodespace ? 'a chat edit: you approve every edit' : 'an edit outside the kodespace folders';
+    if (blockedPath) return `outside the kodespace folders (${blockedPath})`;
+  }
   if (blockedPath) return `outside the task folder (${blockedPath})`;
   if (toolName === 'Bash') return 'not a declared command';
   if (EDIT_TOOLS.includes(toolName)) {
@@ -156,7 +170,7 @@ export class ClaudeAdapter implements AgentAdapter {
       const isQuestion = toolName === 'AskUserQuestion';
       const req: AgentRequest = isQuestion
         ? { id, kind: 'question', questions: ((input.questions as Question[]) ?? []).map((q) => ({ ...q, options: q.options ?? [] })) }
-        : { id, kind: 'permission', toolName, input, reason: permissionReason(toolName, input, spec.folder, options.blockedPath, options.decisionReason), blockedPath: options.blockedPath };
+        : { id, kind: 'permission', toolName, input, reason: permissionReason(toolName, input, spec, options.blockedPath, options.decisionReason), blockedPath: options.blockedPath };
       const decision = await new Promise<Decision | undefined>((resolve) => {
         pending.set(id, resolve);
         const onAbort = () => {

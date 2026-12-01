@@ -1,12 +1,12 @@
 import * as vscode from 'vscode';
 import type { AgentProfile, Effort } from '../core/types';
-import { EFFORTS } from '../core/types';
+import { EFFORTS, FIXED_ROLE_AGENTS } from '../core/types';
 import { validateAgent, validateAgentName } from '../core/kodespace';
 import { recordTraffic } from './featurePanel';
 import type { KodespaceService } from './kodespaceService';
 import { csp, nonce } from './ui';
 
-const ROLE_AGENTS = ['planner', 'diagnoser'];
+const ROLE_AGENTS = FIXED_ROLE_AGENTS;
 
 export interface AgentForm {
   name: string;

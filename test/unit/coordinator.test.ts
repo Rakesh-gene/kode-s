@@ -3,13 +3,13 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { AgentRunSpec } from '../../src/core/agent';
 import { CommandRunner } from '../../src/core/commandRunner';
-import { Coordinator, type PendingRequest } from '../../src/core/coordinator';
+import { Coordinator, repairLimit, repairSession, type PendingRequest } from '../../src/core/coordinator';
 import { checkOpenSpec } from '../../src/core/openspec';
 import { addFolder, createKodespace } from '../../src/core/kodespace';
 import { ProofChecker } from '../../src/core/proofChecker';
 import { Redactor } from '../../src/core/redact';
 import { Store } from '../../src/core/store';
-import type { Feature, FolderSetup, Spec } from '../../src/core/types';
+import type { Feature, FolderSetup, Spec, TaskRun } from '../../src/core/types';
 import { CHANGE, crit, ScriptedAdapter, tempDir, waitFor, write, type Script } from './helpers';
 
 const node = process.execPath;
@@ -35,7 +35,7 @@ const SPEC: Spec = {
   proofs: [{ criterion: 'C1', folder: 'app', command: 'test', kind: 'integration', tests: [TEST_ID] }],
 };
 
-async function harness(scripts: Script[] | ((spec: AgentRunSpec, i: number) => Script), opts: { budget?: number; spec?: Spec } = {}) {
+async function harness(scripts: Script[] | ((spec: AgentRunSpec, i: number) => Script), opts: { budget?: number; spec?: Spec; maxRepairCycles?: number } = {}) {
   const storage = await tempDir('kodes-st-');
   const app = await tempDir('kodes-app-');
   await write(path.join(app, 'run-tests.js'), RUN_TESTS);
@@ -59,7 +59,7 @@ async function harness(scripts: Script[] | ((spec: AgentRunSpec, i: number) => S
     runner,
     proof: new ProofChecker(runner),
     redactor: new Redactor({}),
-    settings: () => ({ featureBudgetUsd: opts.budget ?? 10, taskTimeoutMinutes: 60 }),
+    settings: () => ({ featureBudgetUsd: opts.budget ?? 10, taskTimeoutMinutes: 60, maxRepairCycles: opts.maxRepairCycles }),
   });
   const f = await co.createFeature('Add a multiply(a, b) function', opts.budget);
   return { co, store, app, storage, adapter, f };
@@ -80,7 +80,7 @@ const diagnoseScript =
   (strategy: string, cost = 0.05): Script =>
   async () => ({ finalMessage: JSON.stringify({ diagnosis: 'multiply returns the sum', strategy, folder: 'app', instructions: 'fix it' }), costUsd: cost });
 
-async function planned(scripts: Script[], opts?: { budget?: number }) {
+async function planned(scripts: Script[], opts?: { budget?: number; maxRepairCycles?: number }) {
   const h = await harness(scripts, opts);
   await h.co.plan(h.f.id);
   return h;
@@ -747,5 +747,81 @@ describe('without proof', () => {
     await h.co.implement(h.f.id);
     await expect(h.co.addProof(h.f.id)).rejects.toThrow(/Set up these folders before adding proof: app/);
     expect(await status(h.co, h.f.id)).toMatchObject({ status: 'implemented', skipProof: true });
+  });
+});
+
+describe('repair fixes continue the session that knows the code', () => {
+  it('the fix continues the task session of its folder and agent; diagnosis starts fresh', async () => {
+    const h = await planned([planScript(), implScript('wrong'), diagnoseScript('compute the product'), implScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    const f = await status(h.co, h.f.id);
+    expect(f.status).toBe('passed');
+    const [, task, diagnose, fix] = h.adapter.runs;
+    expect(task.resumeSessionId).toBeUndefined();
+    expect(diagnose.resumeSessionId).toBeUndefined();
+    // The task ran as the adapter's run 1, so its session is session-1.
+    expect(fix).toMatchObject({ mode: 'write', resumeSessionId: 'session-1', agent: { name: 'coder' } });
+    expect(fix.prompt).toMatch(/^Kode-S ran the build and the required tests after your work above, and some failed\. Repair 1/);
+    expect(fix.prompt).toMatch(/read the files again before you edit them/);
+    expect(f.runs.map((r) => `${r.kind}:${r.sessionId}`)).toEqual(['plan:session-0', 'task:session-1', 'diagnose:session-2', 'fix:session-1']);
+  });
+
+  it('when that session is gone, the fix starts a new one', async () => {
+    const gone: Script = async () => ({ status: 'failed', finalMessage: '', error: 'No conversation found', costUsd: 0 });
+    const h = await planned([planScript(), implScript('wrong'), diagnoseScript('compute the product'), gone, implScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('passed');
+    const [, , , resumed, fresh] = h.adapter.runs;
+    expect(resumed.resumeSessionId).toBe('session-1');
+    expect(fresh.resumeSessionId).toBeUndefined();
+    expect(fresh.prompt).toMatch(/^Repair 1 for the feature "Multiply" in folder "app"\. The feature is already implemented/);
+  });
+
+  it('only a completed run of the same folder and agent is continued', () => {
+    const run = (o: Partial<TaskRun>): TaskRun => ({ kind: 'task', agent: 'coder', folder: 'app', model: 'm', effort: 'high', status: 'completed', costUsd: 0, startedAt: '', sessionId: 's', ...o });
+    expect(repairSession([run({ sessionId: 'a' }), run({ kind: 'fix', sessionId: 'b' })], 'app', 'coder')).toBe('b');
+    expect(repairSession([run({ sessionId: 'a' }), run({ kind: 'fix', sessionId: 'b', status: 'failed' })], 'app', 'coder')).toBe('a');
+    expect(repairSession([run({ agent: 'ui-coder' })], 'app', 'coder')).toBeUndefined();
+    expect(repairSession([run({ folder: 'web' })], 'app', 'coder')).toBeUndefined();
+    expect(repairSession([run({ kind: 'diagnose' }), run({ kind: 'plan' })], 'app', 'coder')).toBeUndefined();
+  });
+});
+
+describe('the number of automatic repairs is a setting', () => {
+  it('stops after the configured number of repairs', async () => {
+    const h = await planned([planScript(), implScript('wrong'), diagnoseScript('swap the operands'), implScript('wrong'), diagnoseScript('never reached')], { maxRepairCycles: 1 });
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    const f = await status(h.co, h.f.id);
+    expect(f.status).toBe('failed');
+    expect(f.reason).toMatch(/^Proof still fails after 1 repair cycle: /);
+    expect(f.repairs.map((r) => r.outcome)).toEqual(['failed']);
+    // Plan, task, one diagnosis and one fix: no second cycle.
+    expect(h.adapter.runs).toHaveLength(4);
+  });
+
+  it('0 turns automatic repair off; Fix still works', async () => {
+    const h = await planned([planScript(), implScript('wrong'), diagnoseScript('compute the product'), implScript('correct')], { maxRepairCycles: 0 });
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    let f = await status(h.co, h.f.id);
+    expect(f.status).toBe('failed');
+    expect(f.reason).toMatch(/^Proof failed: .*Automatic repair is off \(kodeS\.maxRepairCycles is 0\)\. Describe what to fix and use Fix/);
+    expect(h.adapter.runs).toHaveLength(2);
+    expect(await h.co.canFix(h.f.id)).toBe(true);
+    await h.co.fix(h.f.id, 'multiply must multiply');
+    f = await status(h.co, h.f.id);
+    expect(f.status).toBe('passed');
+  });
+
+  it('values outside 0 to 10 fall back to the default or the maximum', () => {
+    expect(repairLimit(undefined)).toBe(3);
+    expect(repairLimit(-1)).toBe(3);
+    expect(repairLimit(2.5)).toBe(3);
+    expect(repairLimit(0)).toBe(0);
+    expect(repairLimit(5)).toBe(5);
+    expect(repairLimit(50)).toBe(10);
   });
 });

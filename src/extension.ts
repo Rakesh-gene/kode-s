@@ -5,13 +5,16 @@ import { ensureRuntime, installedRuntime, type RuntimeManifest } from './core/ru
 import type { AgentAdapter } from './core/agent';
 import { ClaudeAdapter } from './core/claudeAdapter';
 import { CommandRunner } from './core/commandRunner';
-import { Coordinator, type ActivityEntry } from './core/coordinator';
+import { ChatService } from './core/chat';
+import { TASK_BUDGET_CHARS } from './core/context/render';
+import { Coordinator, folderClaudeConfig, type ActivityEntry } from './core/coordinator';
 import { ProofChecker } from './core/proofChecker';
 import { Redactor } from './core/redact';
 import { Store, writeOpenSpecChange } from './core/store';
 import type { AgentProfile, Feature, Spec } from './core/types';
 import { ACTIVE_STATUSES } from './core/types';
 import { AgentPanel } from './ui/agentPanel';
+import { ChatPanel, type ChatPanelDeps } from './ui/chatPanel';
 import { CredentialService } from './ui/credentials';
 import { FeaturePanel, webviewTraffic, type FeatureActions } from './ui/featurePanel';
 import { GitDecorations, ORIGINAL_SCHEME, toFileUri } from './ui/fileDecorations';
@@ -19,12 +22,13 @@ import { KodespaceService } from './ui/kodespaceService';
 import { KodespaceRegistry } from './core/kodespaceRegistry';
 import { RequestUi } from './ui/requests';
 import { SetupPanel } from './ui/setupPanel';
-import { AgentsTree, FeaturesTree, FoldersTree, RequestsTree, progressText } from './ui/trees';
+import { AgentsTree, ChatsTree, FeaturesTree, FoldersTree, RequestsTree, progressText } from './ui/trees';
 import { Log, Ui } from './ui/ui';
 
 /** What activate() returns. Integration tests use it to script the agent and inspect state. */
 export interface KodeSApi {
   coordinator: Coordinator;
+  chats: ChatService;
   store: Store;
   credentials: CredentialService;
   kodespace: KodespaceService;
@@ -34,7 +38,7 @@ export interface KodeSApi {
   storageDir: string;
   webviewTraffic: string[];
   claudeAdapter: ClaudeAdapter;
-  trees: { folders: FoldersTree; agents: AgentsTree; features: FeaturesTree; requests: RequestsTree };
+  trees: { folders: FoldersTree; agents: AgentsTree; features: FeaturesTree; chats: ChatsTree; requests: RequestsTree };
   decorations: GitDecorations;
   statusText(): { main: string; bell: string | undefined };
   setAdapter(adapter: AgentAdapter): void;
@@ -42,6 +46,8 @@ export interface KodeSApi {
   panels: {
     draftFeature(): PanelHandle | undefined;
     feature(id: string): PanelHandle | undefined;
+    draftChat(): PanelHandle | undefined;
+    chat(id: string): PanelHandle | undefined;
     agent(name?: string): PanelHandle | undefined;
     setup(alias: string): PanelHandle | undefined;
   };
@@ -56,6 +62,7 @@ export interface PanelHandle {
 
 let coordinatorRef: Coordinator | undefined;
 let kodespaceRef: KodespaceService | undefined;
+let chatsRef: ChatService | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<KodeSApi> {
   // Kodespaces are saved by name in global storage, so any window can open any of them
@@ -135,8 +142,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     runner,
     proof: new ProofChecker(runner),
     redactor,
-    settings: () => ({ featureBudgetUsd: config().get<number>('featureBudgetUsd', 10), taskTimeoutMinutes: config().get<number>('taskTimeoutMinutes', 60) }),
+    settings: () => ({
+      featureBudgetUsd: config().get<number>('featureBudgetUsd', 10),
+      taskTimeoutMinutes: config().get<number>('taskTimeoutMinutes', 60),
+      maxRepairCycles: config().get<number>('maxRepairCycles', 3),
+    }),
     log: (l) => log.line(l),
+    // A chat that can run commands or edit files keeps features from starting until it has answered.
+    blockedBy: () => chatsRef?.blocksFeatures(),
   });
   coordinatorRef = coordinator;
 
@@ -159,18 +172,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     adapter: () => coordinator.adapter,
     specs: allSpecs,
     legacyDirs,
-    beforeSwitch: () => coordinator.assertIdle(),
+    beforeSwitch: () => {
+      coordinator.assertIdle();
+      chatsRef?.assertIdle();
+    },
     afterSwitch: async () => {
       FeaturePanel.closeAll();
+      ChatPanel.closeAll();
       SetupPanel.closeAll();
       AgentPanel.closeAll();
       // recover() marks features left mid-work as interrupted, as at start-up.
       await coordinator.reset();
+      chatsRef?.reset();
       log.line(`Kodespace storage: ${kodespace.storageDir}`);
       onSwitched();
     },
   });
   kodespaceRef = kodespace;
+  const chats = new ChatService({
+    store,
+    adapter: () => coordinator.adapter,
+    broker: coordinator.broker,
+    redactor,
+    settings: () => ({ chatBudgetUsd: config().get<number>('chatBudgetUsd', 2), taskTimeoutMinutes: config().get<number>('taskTimeoutMinutes', 60), agentDefaults: kodespace.defaults() }),
+    featureRunning: () => coordinator.activeFeatureId,
+    contexts: (aliases) => coordinator.contextTexts(aliases, TASK_BUDGET_CHARS),
+    claudeConfig: (p) => folderClaudeConfig(p),
+    saveKodespace: (ks) => kodespace.save(ks),
+    log: (l) => log.line(l),
+  });
+  chatsRef = chats;
   await kodespace.load();
 
   // ---- views
@@ -194,12 +225,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   const foldersTree = new FoldersTree(kodespace, decorations);
   const agentsTree = new AgentsTree(kodespace, allSpecs);
   const featuresTree = new FeaturesTree(coordinator);
+  const chatsTree = new ChatsTree(chats);
   const requestsTree = new RequestsTree(coordinator);
   const foldersView = vscode.window.createTreeView('kodeS.folders', { treeDataProvider: foldersTree });
   const agentsView = vscode.window.createTreeView('kodeS.agents', { treeDataProvider: agentsTree });
   const featuresView = vscode.window.createTreeView('kodeS.features', { treeDataProvider: featuresTree });
+  const chatsView = vscode.window.createTreeView('kodeS.chats', { treeDataProvider: chatsTree });
   const requestsView = vscode.window.createTreeView('kodeS.requests', { treeDataProvider: requestsTree });
-  context.subscriptions.push(foldersTree, foldersView, agentsView, featuresView, requestsView);
+  context.subscriptions.push(foldersTree, foldersView, agentsView, featuresView, chatsView, requestsView);
   const requests = new RequestUi(coordinator, ui, context);
 
   const setTitle = () => {
@@ -269,7 +302,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     { dispose: coordinator.runningChanged.on(() => {
         featuresTree.refresh();
         void updateStatus();
+        // A chat that may act can't while a feature runs; its page says so.
+        ChatPanel.refreshAll();
       }).dispose },
+    // The Chats view shows titles, costs and which chats are answering. Live cost updates are frequent: refresh at most twice a second.
+    { dispose: chats.changed.on(() => refreshChatsSoon()).dispose },
+    { dispose: chats.deleted.on(() => chatsTree.refresh()).dispose },
+    { dispose: chats.runningChanged.on(() => chatsTree.refresh()).dispose },
+    { dispose: chats.activity.on((e) => e.entry.kind === 'tool-result' && decorations.refreshAll()).dispose },
     { dispose: coordinator.setupsChanged.on(() => {
         foldersTree.refresh();
         FeaturePanel.refreshAll();
@@ -284,12 +324,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     }),
   );
 
+  let chatsTimer: NodeJS.Timeout | undefined;
+  function refreshChatsSoon(): void {
+    if (chatsTimer) return;
+    chatsTimer = setTimeout(() => {
+      chatsTimer = undefined;
+      chatsTree.refresh();
+    }, 500);
+  }
+
   // Notify on states that need the user. Notifications only open the place where the user decides.
   const lastStatus = new Map<string, string>();
   onSwitched = () => {
     lastStatus.clear();
     liveCost = undefined;
     featuresTree.refresh();
+    chatsTree.refresh();
     requestsTree.refresh();
     void updateStatus();
   };
@@ -439,6 +489,40 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     },
   };
   const openFeature = (id: string) => FeaturePanel.show(id, panelDeps);
+
+  const chatDeps: ChatPanelDeps = {
+    chats,
+    broker: coordinator.broker,
+    ks: () => kodespace.current,
+    featureRunning: () => coordinator.activeFeatureId,
+    defaultBudgetUsd: () => config().get<number>('chatBudgetUsd', 2),
+    ensureReady,
+    previewRequest: (id) => requests.previewDiff(id),
+    toFeature: (description) => FeaturePanel.showDraft(panelDeps, description),
+    onError: (message) => {
+      log.line(`Chat: ${message}`);
+      void ui.error(message);
+    },
+  };
+  const openChat = (id: string) => ChatPanel.show(id, chatDeps);
+  const chatArg = (arg: unknown): string | undefined => (typeof arg === 'string' ? arg : (arg as { chatId?: string } | undefined)?.chatId);
+  const pickChat = async (placeHolder: string): Promise<string | undefined> => {
+    const list = await chats.list();
+    if (!list.length) {
+      void ui.info('There are no chats in this kodespace yet.');
+      return undefined;
+    }
+    return (await ui.pick(list.map((c) => ({ label: c.title, description: `$${c.costUsd.toFixed(2)}`, id: c.id })), { placeHolder }))?.id;
+  };
+  /** The kodespace folder a path is in, and the path relative to it. */
+  const inFolder = (fsPath: string): { alias: string; rel: string } | undefined => {
+    for (const [alias, f] of Object.entries(kodespace.current?.folders ?? {})) {
+      const rel = path.relative(f.path, fsPath);
+      if (rel === '') return { alias, rel: '' };
+      if (!rel.startsWith('..') && !path.isAbsolute(rel)) return { alias, rel: rel.split(path.sep).join('/') };
+    }
+    return undefined;
+  };
 
   const pickFeature = async (filter: (f: Feature) => boolean, placeHolder: string): Promise<string | undefined> => {
     const fs = (await coordinator.listFeatures()).filter(filter);
@@ -659,6 +743,66 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     const id = featureArg(arg) ?? (await pickFeature((f) => !ACTIVE_STATUSES.includes(f.status), 'Feature to re-plan'));
     if (id) await actions.replan(id);
   });
+  // ---- chats
+  // Ask Kode-S opens a new chat; it is saved when the first message is sent. A preset
+  // ({ message, focus, agent, commands, edits, budgetUsd }) creates it and sends the message (tests, scripts).
+  reg('kodeS.newChat', async (preset?: unknown) => {
+    if (!(await ensureReady())) return undefined;
+    const p = preset as { message?: string; focus?: string; agent?: string; commands?: boolean; edits?: boolean; budgetUsd?: number } | undefined;
+    if (!p?.message) {
+      ChatPanel.showDraft(chatDeps, { focus: p?.focus });
+      return undefined;
+    }
+    const chat = await chats.create({ focus: p.focus, agent: p.agent, access: { commands: p.commands, edits: p.edits }, budgetUsd: p.budgetUsd });
+    openChat(chat.id);
+    void chats.send(chat.id, p.message).catch((err: Error) => chatDeps.onError(err.message));
+    return chat.id;
+  });
+  reg('kodeS.openChat', async (arg?: unknown) => {
+    const id = chatArg(arg) ?? (await pickChat('Chat to open'));
+    if (id) openChat(id);
+    return id;
+  });
+  reg('kodeS.askAbout', async (arg?: unknown) => {
+    if (!(await ensureReady())) return;
+    const p = pathArg(arg);
+    const where = p ? inFolder(p) : undefined;
+    if (!where) return void ui.info('Choose a folder or file in the Folders view.');
+    const text = where.rel ? `About ${where.alias}/${where.rel}: ` : `About the ${where.alias} folder: `;
+    ChatPanel.showDraft(chatDeps, { text, focus: where.alias });
+  });
+  reg('kodeS.askAboutSelection', async () => {
+    if (!(await ensureReady())) return;
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.selection.isEmpty) return void ui.info('Select some code first.');
+    const where = inFolder(editor.document.uri.fsPath);
+    const ref = where ? `${where.alias}/${where.rel}` : editor.document.uri.fsPath;
+    const { start, end } = editor.selection;
+    const code = editor.document.getText(editor.selection);
+    const lines = start.line === end.line ? `line ${start.line + 1}` : `lines ${start.line + 1}-${end.line + 1}`;
+    const text = `About ${ref}, ${lines}:\n\`\`\`${editor.document.languageId}\n${code.length > 8000 ? `${code.slice(0, 8000)}\n…` : code}\n\`\`\`\n\n`;
+    ChatPanel.showDraft(chatDeps, { text, focus: where?.alias });
+  });
+  reg('kodeS.renameChat', async (arg?: unknown) => {
+    const id = chatArg(arg) ?? (await pickChat('Chat to rename'));
+    const chat = id ? await chats.get(id) : undefined;
+    if (!chat) return;
+    const title = await ui.inputBox({ title: 'Rename chat', value: chat.title, validateInput: (v) => (v.trim() ? undefined : 'Enter a name.') });
+    if (title?.trim()) await chats.update(chat.id, { title });
+  });
+  reg('kodeS.deleteChat', async (arg?: unknown, confirm?: unknown) => {
+    const id = chatArg(arg) ?? (await pickChat('Chat to delete'));
+    const chat = id ? await chats.get(id) : undefined;
+    if (!chat) return false;
+    if (confirm !== false && (await ui.modal(`Delete the chat "${chat.title}"?`, 'Its messages are deleted. Changes Claude made to your files stay.', 'Delete')) !== 'Delete') return false;
+    await chats.delete(chat.id);
+    return true;
+  });
+  reg('kodeS.stopChat', async (arg?: unknown) => {
+    const id = chatArg(arg) ?? chats.runningIds()[0];
+    if (id) await chats.cancel(id);
+  });
+
   reg('kodeS.showRequests', () => vscode.commands.executeCommand('kodeS.requests.focus'));
   reg('kodeS.reviewRequest', (arg?: unknown) => requests.review(typeof arg === 'string' ? arg : undefined));
   reg('kodeS.showLog', () => log.show());
@@ -667,6 +811,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
 
   return {
     coordinator,
+    chats,
     store,
     credentials,
     kodespace,
@@ -678,13 +823,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     },
     webviewTraffic,
     claudeAdapter,
-    trees: { folders: foldersTree, agents: agentsTree, features: featuresTree, requests: requestsTree },
+    trees: { folders: foldersTree, agents: agentsTree, features: featuresTree, chats: chatsTree, requests: requestsTree },
     decorations,
     statusText: () => ({ main: main.text, bell: coordinator.pendingRequests().length ? bell.text : undefined }),
     setAdapter: (a) => coordinator.setAdapter(a),
     panels: {
       draftFeature: () => featureHandle(FeaturePanel.draft()),
       feature: (id) => featureHandle(FeaturePanel.get(id)),
+      draftChat: () => chatHandle(ChatPanel.draftPanel()),
+      chat: (id) => chatHandle(ChatPanel.get(id)),
       agent: (name) => {
         const p = AgentPanel.get(name);
         return p && { html: p.panel.webview.html, id: name, receive: (m) => p.receive(m), dispose: () => p.panel.dispose() };
@@ -701,9 +848,14 @@ function featureHandle(p: FeaturePanel | undefined): PanelHandle | undefined {
   return p && { html: p.panel.webview.html, get id() { return p.id; }, receive: (m) => p.receive(m), dispose: () => p.panel.dispose() };
 }
 
+function chatHandle(p: ChatPanel | undefined): PanelHandle | undefined {
+  return p && { html: p.html, get id() { return p.id; }, receive: (m) => p.receive(m), dispose: () => p.panel.dispose() };
+}
+
 export async function deactivate(): Promise<void> {
   // Closing the window stops the agent and every process Kode-S started, then lets other
   // windows open this window's kodespace.
+  await chatsRef?.cancelAll();
   await coordinatorRef?.dispose();
   kodespaceRef?.release();
 }

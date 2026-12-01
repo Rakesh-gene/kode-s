@@ -94,7 +94,7 @@ describe('Kodespace and Store', () => {
     const added = addFolder(ks, outside, 'api');
     ks = added.kodespace;
     expect(Object.keys(ks.folders)).toHaveLength(2);
-    expect(Object.keys(ks.agents).sort()).toEqual(['coder', 'diagnoser', 'planner']);
+    expect(Object.keys(ks.agents).sort()).toEqual(['assistant', 'coder', 'diagnoser', 'planner']);
     await store.writeKodespace(ks);
     await store.writeSetup('api', { commands: { t: { run: ['node', '-v'] } }, verify: [] });
     expect(await store.readKodespace()).toEqual(ks);
@@ -124,6 +124,17 @@ describe('Kodespace and Store', () => {
     expect(ks.agents.coder.instructions).toMatch(/HANDOFF/);
     // upsertAgent keeps them unchanged (it trims, and they have no outer whitespace).
     expect(upsertAgent(ks, 'coder', ks.agents.coder).agents.coder).toEqual(ks.agents.coder);
+    // The chat agent: medium effort by default, never more than the default effort when that is low.
+    expect(ks.agents.assistant).toMatchObject({ model: defaults.model, effort: 'medium', ...DEFAULT_AGENT_TEXT.assistant });
+    expect(ks.agents.assistant.instructions).toMatch(/^You are the assistant\./);
+    expect(createKodespace('k', [], { ...defaults, effort: 'low' }).agents.assistant.effort).toBe('low');
+  });
+
+  it('the planner, diagnoser and assistant keep their names, can not be deleted and are not offered for tasks', () => {
+    const ks = createKodespace('k', [], defaults);
+    expect(agentDeleteBlocker(ks, 'assistant', [])).toBe('"assistant" is used for chats.');
+    expect(agentDeleteBlocker(ks, 'planner', [])).toBe('"planner" is used for planning.');
+    expect(agentDeleteBlocker(ks, 'coder', [])).toBeUndefined();
   });
 
   it('adds, edits and deletes agents; an agent used by a spec cannot be deleted', () => {

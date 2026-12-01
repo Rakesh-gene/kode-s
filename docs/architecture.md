@@ -7,10 +7,12 @@ Everything Kode-S itself does runs in the VS Code extension host, written in Typ
 ```text
 Extension host
 ├── UI layer
-│   ├── tree views (Folders, Features, Requests), status bar, notifications
-│   └── webview panels (Folder setup, Feature: Spec / Activity / Result)
+│   ├── tree views (Folders, Agents, Features, Chats, Requests), status bar, notifications
+│   └── webview panels (Folder setup, Feature: Chat / Spec sheet / Result, Chat, Agent form)
 ├── Kodespace              folders, aliases, agent profiles (model, effort, instructions)
 ├── Coordinator            feature state machine, approval binding, repair loop, budgets
+├── ChatService            chats: one message at a time, session continued, access, budget
+├── RequestBroker          every pending question and permission request (features and chats)
 ├── Prompts                builds task prompts and parses spec/diagnosis JSON
 ├── Credentials            SecretStorage key, cloud provider settings → runtime environment
 ├── AgentAdapter (interface)
@@ -36,7 +38,11 @@ The UI layer only reads state and sends user intents. The Coordinator is the onl
 - runs proof and repair;
 - enforces cost budgets.
 
-It emits typed events (`featureChanged`, `activity`, `requestChanged`) that the UI subscribes to.
+It emits typed events (`featureChanged`, `activity`, `runningChanged`) that the UI subscribes to.
+
+**ChatService** (`src/core/chat.ts`). It runs chats, which have no spec, approval or proof. Each message is one run in `chat` mode in the chat's working folder, with the other folders added. The first message of a session carries the folders, their project maps and their Claude setup; later messages continue the session with `resume`. When a session can't be continued, a new one is started from the transcript. A chat has its own budget and active-time limit, records its runs and cost like a feature, and keeps its transcript in order (writes are queued per chat). It refuses to act (commands or edits) while a feature runs, and while a chat that may act is answering, the Coordinator refuses to start a feature (`blockedBy`).
+
+**RequestBroker** (`src/core/requests.ts`). The one place requests live. Feature runs and chats hand it their run's request stream (`host`); it gives each request a Kode-S ID, answers "allow for this task/chat" from the owner's memory, and cancels what is still pending when a run ends. The Requests view, the status bar, notifications, the modal and both chat panels read and decide through it. Each request carries its owner (`feature` or `chat`) and the kodespace folders, so paths are shown as `alias/path`.
 
 **AgentAdapter.** The interface the Coordinator uses. It keeps Claude SDK types out of the rest of the code:
 
@@ -46,7 +52,8 @@ interface AgentAdapter {
     folder: string;              // working directory
     otherFolders: string[];      // the rest of the kodespace: readable, skills loaded, not editable
     prompt: string;
-    mode: 'read-only' | 'write';
+    mode: 'read-only' | 'write' | 'chat';
+    chatAccess?: { commands: boolean; edits: boolean }; // chat runs only
     allowedCommands: string[][]; // declared commands, pre-approved
     agent: {                     // the Kode-S agent profile for this run
       name: string; model: string;
@@ -94,6 +101,7 @@ Kode-S configures the SDK so that only safe or pre-declared actions run without 
 | --- | --- |
 | **Planning, diagnosis** (read-only) | `permissionMode: 'default'`. The `tools` list holds read-only file tools, `AskUserQuestion` and the tool Claude uses to invoke skills (M4 confirms its exact name). There are no edits and no shell, so nothing can change. Questions reach the user. |
 | **Implementation, repair fix** (write) | `permissionMode: 'acceptEdits'`: edits inside the task's folder run without asking. `allowedTools` contains a scoped `Bash(...)` rule for each declared command of that folder. Edits to the other kodespace folders are denied with `Edit(//<folder>/**)` rules, because `acceptEdits` would otherwise auto-approve them as added directories. The deny message tells Claude that folder belongs to its own task. Edits outside the kodespace, other shell commands, web access and MCP tools fall through to `canUseTool`, which means the user. |
+| **Chat** | `permissionMode: 'default'`. Read-only by default: the `tools` list is the planning one. **Allow commands** adds `Bash`, with a scoped `Bash(...)` rule for each declared command of the working folder; other commands ask. **Allow edits** adds the edit tools with no allow rule, so every edit, in any kodespace folder, asks the user (the request says "a chat edit: you approve every edit", or that it is outside the kodespace folders). There is no edit guard hook: a chat is not confined to one folder. |
 | **Always** | `disallowedTools` contains deny rules for Kode-S's storage directory (`Read(//<storage>/**)`, `Edit(//<storage>/**)`). Kode-S sets `permissionMode` explicitly on every run, and never uses `bypassPermissions`, `auto` or `dontAsk`. |
 
 **Folder settings and Kode-S rules together.** A folder's `.claude/settings.json` can add its own allow, ask and deny rules, hooks and environment, and those apply to runs in that folder. That is how a repository pre-approves its own routine commands. Deny rules are checked before allow rules, so a folder's allow rule can't override Kode-S's deny rules for storage and for other folders. A folder's hooks run as the user, just as they would in the user's own Claude sessions there. The Folders tree shows when a folder has `.claude/` configuration, so the user knows it is in effect.
@@ -142,11 +150,13 @@ Each kodespace has its own directory under `context.globalStorageUri`, outside t
   features/<id>/spec.json          the spec (user-editable)
   features/<id>/activity.jsonl     bounded, redacted activity log
   features/<id>/reports/<sha>.json copies of proof reports
+  chats/<id>/chat.json             title, agent, working folder, access, budget, cost, session ID, runs
+  chats/<id>/activity.jsonl        the chat's transcript (bounded, redacted)
 ```
 
 - The API key is kept only in `context.secrets` (VS Code `SecretStorage`).
 - Files are written atomically: write to a temporary file, then rename.
-- Switching kodespaces is refused while a feature runs. A switch closes feature, setup and agent tabs and recovers the new kodespace's features as at start-up.
+- Switching kodespaces is refused while a feature runs or a chat answers. A switch closes feature, chat, setup and agent tabs and recovers the new kodespace's features as at start-up.
 - Before 0.2.1 each VS Code workspace kept one kodespace in `context.storageUri`. On start-up that folder (and the pre-release `kode-s.kode-s` one beside it) is moved into `kodespaces/`, and absolute report paths in its features are rewritten.
 - On start-up, a feature left *implementing*, *verifying* or *repairing* becomes **blocked** ("interrupted, review and continue"). Nothing restarts silently.
 - Agent session transcripts are kept by the agent runtime under the user's home directory, not in the project folders. Kode-S stores only session IDs.

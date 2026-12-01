@@ -47,7 +47,7 @@ describe('M2: kodespace, agents, folder setup', () => {
     assert.strictEqual(await vscode.commands.executeCommand('kodeS.createKodespace', { name: 'calc', folders: [workspace] }), true);
     const ks = api.kodespace.current!;
     assert.strictEqual(ks.name, 'calc');
-    assert.deepStrictEqual(Object.keys(ks.agents).sort(), ['coder', 'diagnoser', 'planner']);
+    assert.deepStrictEqual(Object.keys(ks.agents).sort(), ['assistant', 'coder', 'diagnoser', 'planner']);
     assert.ok(fs.existsSync(path.join(api.storageDir, 'kodespace.yaml')));
     assert.ok(!fs.existsSync(path.join(workspace, 'kodespace.yaml')));
   });

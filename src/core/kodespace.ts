@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import type { AgentProfile, Effort, Kodespace, Spec } from './types';
-import { EFFORTS } from './types';
+import { EFFORTS, FIXED_ROLE_AGENTS, ROLE_PURPOSE } from './types';
 import { DEFAULT_AGENT_TEXT, type RoleAgent } from './defaultAgents';
 
 export { DEFAULT_AGENT_TEXT };
@@ -10,16 +10,27 @@ export interface AgentDefaults {
   effort: Effort;
 }
 
-/** A new kodespace starts with the planner, coder and diagnoser agents (D5: same defaults for all three). */
+/**
+ * A new kodespace starts with the planner, coder and diagnoser agents (D5: same defaults for all
+ * three), and the assistant for chats.
+ */
 export function createKodespace(name: string, folderPaths: string[], defaults: AgentDefaults): Kodespace {
   const agent = (role: RoleAgent): AgentProfile => ({ model: defaults.model, effort: defaults.effort, ...DEFAULT_AGENT_TEXT[role] });
   let ks: Kodespace = {
     name: name.trim() || 'kodespace',
     folders: {},
-    agents: { planner: agent('planner'), coder: agent('coder'), diagnoser: agent('diagnoser') },
+    agents: { planner: agent('planner'), coder: agent('coder'), diagnoser: agent('diagnoser'), assistant: assistantAgent(defaults) },
   };
   for (const p of folderPaths) ks = addFolder(ks, p).kodespace;
   return ks;
+}
+
+/**
+ * The chat agent: the default model, at medium effort (lower when the default is lower), since
+ * most chat turns are questions. Kodespaces made before chats existed get it on their first chat.
+ */
+export function assistantAgent(defaults: AgentDefaults): AgentProfile {
+  return { model: defaults.model, effort: defaults.effort === 'low' ? 'low' : 'medium', ...DEFAULT_AGENT_TEXT.assistant };
 }
 
 export function suggestAlias(ks: Kodespace, folderPath: string): string {
@@ -108,7 +119,7 @@ export function duplicateAgentName(ks: Kodespace, name: string): string {
 /** Agents that can't be deleted: the role agents and any agent a spec assigns to a task. */
 export function agentDeleteBlocker(ks: Kodespace, name: string, specs: Spec[]): string | undefined {
   if (!ks.agents[name]) return `There is no agent named "${name}".`;
-  if (name === 'planner' || name === 'diagnoser') return `"${name}" is used for ${name === 'planner' ? 'planning' : 'repair diagnosis'}.`;
+  if (FIXED_ROLE_AGENTS.includes(name)) return `"${name}" is used for ${ROLE_PURPOSE[name]}.`;
   const uses = specs.reduce((n, s) => n + s.tasks.filter((t) => t.agent === name).length, 0);
   if (uses > 0) return `"${name}" is used by ${uses} task${uses === 1 ? '' : 's'} in a spec.`;
   return undefined;
@@ -125,6 +136,7 @@ export function deleteAgent(ks: Kodespace, name: string, specs: Spec[]): Kodespa
 export function agentRole(ks: Kodespace, name: string, specs: Spec[]): string {
   if (name === 'planner') return 'planner';
   if (name === 'diagnoser') return 'diagnoser';
+  if (name === 'assistant') return 'chats';
   const uses = specs.reduce((n, s) => n + s.tasks.filter((t) => t.agent === name).length, 0);
   return `used by ${uses} task${uses === 1 ? '' : 's'}`;
 }

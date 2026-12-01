@@ -1,7 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.5
 
+- **Ask Kode-S: chats about your folders.** A new **Chats** view and chat panel for questions and small changes, outside the feature workflow:
+  - **Ask Kode-S**, **Ask Kode-S About This** (Folders view) and **Ask Kode-S About Selection** (editor) open a chat. Claude reads every kodespace folder, gets their project maps, and follows their `CLAUDE.md` and skills.
+  - Read-only by default. **Allow commands** and **Allow edits** are per chat. Every edit, and every command that is not declared, waits for your approval in the chat, with **View diff** for edits.
+  - Follow-ups continue the conversation. File references in answers open the file at that line. Each chat has a budget (`kodeS.chatBudgetUsd`, default $2) and a Stop button.
+  - **Turn into feature…** starts New Feature from the chat.
+  - Chats are saved with the kodespace; rename and delete them in the Chats view.
+  - A new `assistant` agent (medium effort) answers chats; kodespaces made earlier get it on their first chat.
+- **The number of automatic repairs is a setting.** `kodeS.maxRepairCycles` (default 3, up to 10) sets how many diagnose-and-fix cycles run after a failed proof. `0` turns automatic repair off: the feature stops at the first failed proof and **Fix failures** is up to you. A repair that repeats an earlier strategy is rejected and counts as a cycle.
+- **Repairs continue the session that wrote the code.** A repair fix now continues the session of the task (or earlier fix) that last worked in that folder with that agent, so it starts from what it already knows instead of re-reading the code. If that session has expired, the fix starts a new one as before.
+- Requests show paths as `folder/path` instead of full paths, and the Requests view no longer repeats the tool name.
 - **Implement a feature without proof.** Folders no longer need build and test commands before you can plan:
   - Check **Without proof** when you describe a feature. It starts checked when a folder is not set up.
   - On a feature that stopped, including one whose planning stopped for folder setup, click **Continue without proof**.
