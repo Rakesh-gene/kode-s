@@ -4,7 +4,7 @@ These checks use a real API key and cost real money, so they are run by hand bef
 
 ## Not yet run
 
-Everything below still needs a run with a real API key. The automated suites (`npm test`, `npm run test:integration`) already cover the same flows with a scripted agent. They also start the real bundled runtime, list its models and confirm that an invalid key is rejected.
+Everything below still needs a run with a real API key. The automated suites (`npm test`, `npm run test:integration`) already cover the same flows with a scripted agent. They also start the real bundled runtime, list its models and confirm that an invalid key is rejected. Checks 12–17 (0.2.5) matter most: chat mode, resuming a task session for a repair, and edits approved in an added folder have only been run against the scripted agent.
 
 ## Checklist
 
@@ -21,6 +21,12 @@ Everything below still needs a run with a real API key. The automated suites (`n
 | 9 | A web criterion is proven with **UI automation** (`kind: "ui"`, Playwright JSON report) | | |
 | 10 | Runs 2–9 pass again with `kodeS.claudeExecutable` set to an installed `claude` | | |
 | 11 | Cost per completed feature is recorded, to revisit the starter agent defaults (D5) | | |
+| 12 | A failing proof is repaired by a fix that continues the task's session (the fix run shows the task's session ID), and a fix still works after that session has expired | | |
+| 13 | A feature **without proof** on a folder with no setup is planned with no proofs, implemented, and ends as *implemented, not proven*; **Add proof** after setting the folder up re-plans and passes without re-running finished tasks | | |
+| 14 | A read-only chat answers a question across two folders, citing `path:line` references that open in the editor; a follow-up continues the same session | | |
+| 15 | A chat with **Allow edits** asks for every edit (with **View diff**) in both folders, and makes no change when denied | | |
+| 16 | A chat with **Allow commands** runs a declared command without asking and asks before any other | | |
+| 17 | **Turn into feature…** from a chat plans a feature from its description | | |
 
 ## Packaging
 

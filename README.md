@@ -10,13 +10,15 @@ Hand a feature to Claude and get back working code in the folders you already ha
 describe a feature → Claude plans a spec (OpenSpec) → you approve it
   → Claude implements it in your folders, writing the tests the spec names
   → Kode-S runs your build and those tests and reads their reports
-  → passed / failed (with up to three repair cycles) / blocked
+  → passed / failed (after automatic repair cycles, three by default) / blocked
 ```
+
+For questions about your code and small changes, **Ask Kode-S** opens a chat instead, with no spec or proof.
 
 ## What you get
 
 - **A spec you approve before anything changes.** Claude reads your code read-only and writes a spec sheet: acceptance criteria as [OpenSpec](https://github.com/Fission-AI/OpenSpec) requirements with GIVEN/WHEN/THEN scenarios, tasks per folder and agent, and for every criterion the exact tests that must pass. Nothing is written until you click **Approve spec**. Specs can be exported as an OpenSpec change into any folder.
-- **Proof, not promises.** A feature passes only when your build passes and every test ID the spec names is present once in a fresh test report and passed. What Claude says about its own work never counts. Failures get up to three automatic repair cycles, then **Fix** with your note.
+- **Proof, not promises.** A feature passes only when your build passes and every test ID the spec names is present once in a fresh test report and passed. What Claude says about its own work never counts. Failures get automatic repair cycles (three by default, `kodeS.maxRepairCycles`), each continuing the session that wrote the code, then **Fix** with your note. When a folder has no tests yet, a feature can be implemented **without proof** and proven later.
 - **Several folders and agents.** A *kodespace* groups the folders a feature may touch (an API and a web app, say), each with its own commands. Agents have their own model, effort, instructions, budget and time limit. Each folder's `CLAUDE.md`, skills and `.claude` settings apply to runs in it.
 - **You decide.** Every command Kode-S did not pre-approve, every edit outside the task's folder and every question from Claude comes to you, with **Allow once**, **Allow for this task** or **Deny**.
 - **See what changed.** The Folders view lists each folder's files the way the Explorer does, including folders outside your workspace, with Git's change letters and colors, dimmed gitignored files, and **Open Changes** for a side-by-side diff.
@@ -85,16 +87,19 @@ When a folder has no build or test commands yet, or you just want the code writt
 | `kodeS.defaultModel` | `claude-opus-5-5` | Model given to newly created agents |
 | `kodeS.defaultEffort` | `high` | Effort given to newly created agents |
 | `kodeS.featureBudgetUsd` | `10` | Default budget per feature, in US dollars |
-| `kodeS.taskTimeoutMinutes` | `60` | Active work per task run; time waiting on you is not counted |
+| `kodeS.chatBudgetUsd` | `2` | Default budget per chat, in US dollars |
+| `kodeS.taskTimeoutMinutes` | `60` | Active work per task run or chat answer; time waiting on you is not counted |
+| `kodeS.maxRepairCycles` | `3` | Automatic repair cycles after a failed proof (0 to 10; 0 turns automatic repair off, **Fix** still works) |
 | `kodeS.claudeExecutable` | empty | An installed `claude` to use instead of the downloaded runtime |
 
 ## Commands
 
-All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Show Requests, Review Request and Show Log.
+All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Ask Kode-S, Open Chat, Ask Kode-S About Selection, Show Requests, Review Request and Show Log. The Folders view adds **Ask Kode-S About This** on folders and files, and the Chats view has Rename, Delete and Stop.
 
 ## Known limitations
 
-- One feature runs at a time.
+- One feature runs at a time. While it runs, chats can only read, and a chat that may run commands or edit files keeps features from starting until it has answered.
+- A feature implemented without proof ends as **implemented, not proven**: nothing was run to check it.
 - Amazon Bedrock, Google Vertex AI and Microsoft Foundry have not been verified with live runs yet.
 - Change markers and **Open Changes** need Git; folders outside Git show only gitignored entries, dimmed.
 - Exported OpenSpec changes add requirements (`## ADDED Requirements`). If your project's OpenSpec specs already have a requirement the feature changes, edit it into `## MODIFIED Requirements` by hand.

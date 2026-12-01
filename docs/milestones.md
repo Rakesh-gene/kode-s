@@ -20,8 +20,19 @@ The work is split into small vertical slices. Each slice ends with something tha
 A live check confirms the tool name skills need in read-only runs. It also confirms that a skill defined only in another kodespace folder is available, and that a folder's `.claude/settings.json` allow rule pre-approves its command. They also verify allow/deny/stop decisions, question answers keyed by question text, cancel, a budget stop and resume by session ID. A manual check runs one read-only planning run with a real key. |
 | **M5: Plan and approve** | Coordinator planning, spec validation, question form, Spec tab, approval hash, Features tree | With a scripted agent: description → (question answered) → spec → awaiting approval. An invalid spec gives a clear blocked reason. Spec JSON wrapped in prose or a code fence is accepted. Editing the spec invalidates approval. Approving does not start work. |
 | **M6: Implement and requests** | Task execution, Activity tab, Requests tree, notification, modal, Continue, Cancel, cost display | A scripted permission request shows the full tool input and round-trips each decision. A closed modal leaves the request pending. *Allow for this task* answers only identical later calls in that run. No `.claude/settings.local.json` is ever written. Continue skips finished tasks and resumes an interrupted one. Cancel stops the agent and its commands. Cost totals match the per-run results. |
-| **M7: Verify, repair, result** | Proof phase, repair loop (three cycles), budgets, Result tab, status bar | A failing proof is repaired to a pass. Three distinct failures leave the feature **failed** with its reason. A repeated strategy is rejected. An exhausted budget leaves the feature **blocked**, and Raise budget and continue works. The Result tab matches the stored feature state. |
+| **M7: Verify, repair, result** | Proof phase, repair loop (three cycles; a setting since 0.2.5), budgets, Result tab, status bar | A failing proof is repaired to a pass. Three distinct failures leave the feature **failed** with its reason. A repeated strategy is rejected. An exhausted budget leaves the feature **blocked**, and Raise budget and continue works. The Result tab matches the stored feature state. |
 | **M8: Live qualification** | Per-platform `.vsix` packaging and a recorded live run | On a clean machine without the `claude` CLI, with only an API key, "Add a multiply(a, b) function" goes from description to **passed** on a disposable npm folder using only the UI. A disposable two-folder project (API and web) passes a cross-folder feature. Its tasks use two agents with different models and effort, the web folder's `CLAUDE.md` rule is followed, a skill from the API folder is used by the web task, and at least one permission request is answered through the modal. The same runs pass with `kodeS.claudeExecutable` set. Results and costs are recorded in `docs/validation.md`. |
+
+## Delivered since version 1
+
+Built from user testing after the milestones above; details are in [progress.md](progress.md).
+
+| Version | Change |
+| --- | --- |
+| 0.2.0 | Marketplace publishing (publisher RakeshRajaiah), one 1.6 MB VSIX for every platform, runtime downloaded on first use, OpenSpec specs |
+| 0.2.1 | Kodespaces saved by name and reopened from any window |
+| 0.2.4 | Detailed instructions for the starting agents; runs told to use each folder's `CLAUDE.md`, skills and subagents |
+| 0.2.5 | Features without proof; **Ask Kode-S** chats (read-only, commands and edits with approval); repair fixes continue their session; configurable repair cycles |
 
 ## After version 1
 
@@ -29,4 +40,3 @@ A live check confirms the tool name skills need in read-only runs. It also confi
 - Optional OS-level sandboxing of the agent's shell commands through the SDK's sandbox settings
 - Parallel tasks in different folders
 - Remote/WSL support
-- Marketplace publishing
