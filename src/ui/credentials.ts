@@ -74,6 +74,30 @@ export class CredentialService {
     this.changed.fire();
   }
 
+  /**
+   * Asks for a key in the masked input and saves it, replacing any saved key. Returns true when
+   * a key was saved; Escape or a blocked key leaves the saved key as it was.
+   */
+  async promptApiKey(ui: Ui): Promise<boolean> {
+    const replacing = this.hasApiKey();
+    const key = await ui.inputBox({
+      title: replacing ? 'Update Anthropic API key' : 'Anthropic API key',
+      prompt: replacing
+        ? 'Paste the new API key. It replaces the saved key and is stored only in VS Code secret storage. Press Escape to keep the saved key.'
+        : 'Paste your API key. It is stored only in VS Code secret storage.',
+      password: true,
+      placeHolder: 'sk-ant-…',
+      // A plain string would be an error, which blocks Enter; an unfamiliar format is only a warning.
+      validateInput: (v) => {
+        const m = keyInputMessage(v);
+        return m && { message: m.message, severity: m.severity === 'error' ? vscode.InputBoxValidationSeverity.Error : vscode.InputBoxValidationSeverity.Warning };
+      },
+    });
+    if (!key || keyInputMessage(key)?.severity === 'error') return false;
+    await this.setApiKey(normalizeKey(key));
+    return true;
+  }
+
   /** The Connect to Claude flow. Returns true when credentials were saved. */
   async connect(ui: Ui, preset?: { apiKey?: string }): Promise<boolean> {
     if (preset?.apiKey) {
@@ -82,7 +106,7 @@ export class CredentialService {
     }
     const choice = await ui.pick(
       [
-        { label: 'API key', description: 'An Anthropic API key from the Claude Console', id: 'anthropic' as Provider },
+        { label: 'API key', description: this.hasApiKey() ? 'Replace the saved Anthropic API key' : 'An Anthropic API key from the Claude Console', id: 'anthropic' as Provider },
         { label: 'Amazon Bedrock', description: 'Preview, not yet verified: uses the AWS credentials already set up on this machine', id: 'bedrock' as Provider },
         { label: 'Google Vertex AI', description: 'Preview, not yet verified: uses Google Cloud application default credentials', id: 'vertex' as Provider },
         { label: 'Microsoft Foundry', description: 'Preview, not yet verified: uses the Azure credentials already set up on this machine', id: 'foundry' as Provider },
@@ -93,22 +117,8 @@ export class CredentialService {
     const cfg = vscode.workspace.getConfiguration('kodeS');
     const g = vscode.ConfigurationTarget.Global;
     switch (choice.id) {
-      case 'anthropic': {
-        const key = await ui.inputBox({
-          title: 'Anthropic API key',
-          prompt: 'Paste your API key. It is stored only in VS Code secret storage.',
-          password: true,
-          placeHolder: 'sk-ant-…',
-          // A plain string would be an error, which blocks Enter; an unfamiliar format is only a warning.
-          validateInput: (v) => {
-            const m = keyInputMessage(v);
-            return m && { message: m.message, severity: m.severity === 'error' ? vscode.InputBoxValidationSeverity.Error : vscode.InputBoxValidationSeverity.Warning };
-          },
-        });
-        if (!key || keyInputMessage(key)?.severity === 'error') return false;
-        await this.setApiKey(normalizeKey(key));
-        return true;
-      }
+      case 'anthropic':
+        return this.promptApiKey(ui);
       case 'bedrock': {
         const region = await ui.inputBox({ title: 'Amazon Bedrock region', value: this.settings().bedrockRegion ?? 'us-east-1' });
         if (!region) return false;

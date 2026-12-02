@@ -25,7 +25,7 @@ Product wording follows Anthropic's branding rules: the agent is called "Claude"
    - **API key**: a masked input box; the key is saved to VS Code secret storage and checked with a minimal call.
    - **Amazon Bedrock / Google Vertex AI / Microsoft Foundry**: a short form for region, project or resource; the existing cloud credentials on the machine are used.
 
-   **Kode-S: Change Credentials** and **Kode-S: Remove API Key** are always available.
+   **Kode-S: Update API Key** goes straight to the masked input and replaces the saved key (Escape keeps it). **Kode-S: Change Credentials** (choose the provider again) and **Kode-S: Remove API Key** are always available. The Folders view's **…** menu lists all three when they apply, and the `kodeS.provider` setting links to them in the Settings editor.
 2. **Kodespace.** **Create kodespace** asks for a name and offers the open workspace folders as checkboxes. **Add folder** accepts any other local folder and suggests an alias. A new kodespace starts with the `planner`, `coder` and `diagnoser` agents, using the defaults from settings, and the `assistant` for chats (at medium effort).
 3. **Agents.** **Add agent** or **Edit** (the pencil on an agent) opens the agent form with every field on one page:
    - name and a one-line description (the `planner` and `diagnoser` keep their names; their model and effort can change);
@@ -66,7 +66,7 @@ For everything that is not a feature: questions about the code, finding things, 
 
 All are prefixed `Kode-S:`:
 
-- Setup: `Connect to Claude`, `Change Credentials`, `Remove API Key`, `Check Setup`
+- Setup: `Connect to Claude`, `Update API Key`, `Change Credentials`, `Remove API Key`, `Check Setup`
 - Kodespace: `Create Kodespace`, `Open Kodespace` (the saved kodespaces, plus Create, Import from File and Show Where Kodespaces Are Saved), `Import Kodespace from File`, `Close Kodespace`, `Delete Kodespace`, `Show Where Kodespaces Are Saved`, `Add Folder`, `Set Up Folder`, `Add Agent`, `Edit Agent`
 - Feature: `New Feature`, `Open Feature`, `Show Activity`, `Approve Spec`, `Implement`, `Continue`, `Fix Failures`, `Cancel Feature`, `Re-plan`
 - Chat: `Ask Kode-S`, `Open Chat`, `Ask Kode-S About Selection` (and, in the views, Ask Kode-S About This, Rename Chat, Delete Chat, Stop Answer)
@@ -87,7 +87,7 @@ All are prefixed `Kode-S:`:
 Model and effort used by a run always come from that run's agent profile in the kodespace. The two defaults only seed new agents.
 | `kodeS.claudeExecutable` | empty | Path to an installed `claude` executable to use instead of the runtime Kode-S downloads on first use (for machines that can't reach registry.npmjs.org) |
 
-The API key is not a setting. It lives only in secret storage.
+The API key is not a setting. It lives only in secret storage; the `kodeS.provider` setting's description links to Update API Key, Change Credentials, Remove API Key and Check Setup.
 
 ## Principles
 

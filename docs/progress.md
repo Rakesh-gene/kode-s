@@ -102,6 +102,8 @@ Commands: `npm test` (unit), `npm run test:integration` (VS Code host), `npm run
   - **A chat's model was not checked against the runtime's models**, and a failure after choosing a new model was taken for an expired session (session dropped, restarted from history). Both fixed; a failed new choice keeps the conversation.
   - Smaller: settings are validated before anything changes; no wait between the "not while answering" check and the change; a deleted agent resolves to `assistant` in the pickers and notes; open chats refresh when an agent is edited; Model is a text box when the runtime can't list models; Reasoning is off for models without an effort setting.
   - 203 unit + 42 integration tests green.
+- 2026-12-02: 0.2.7 (tag v0.2.7). From user testing: once a key was saved there was no visible way to change it. **Kode-S: Update API Key** goes straight to the masked input (no provider choice), replaces the saved key and checks it; Escape keeps the saved key. The `kodeS.provider` setting (now first in Settings) links to Update API Key, Change Credentials, Remove API Key and Check Setup, and the Folders view's **…** menu lists them when they apply (`kodeS.hasApiKey` context key).
+  - 203 unit + 44 integration tests green. Unit tests must be run from `C:\MyData\...` (uppercase drive): from a lowercase `c:` working directory vitest loads itself twice and every suite fails with "Cannot read properties of undefined (reading 'config')".
 
 ## Notes
 

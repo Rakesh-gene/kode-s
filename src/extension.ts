@@ -250,6 +250,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   let liveCost: { id: string; cost: number } | undefined;
   const updateStatus = async () => {
     await vscode.commands.executeCommand('setContext', 'kodeS.connected', credentials.isConnected());
+    await vscode.commands.executeCommand('setContext', 'kodeS.hasApiKey', credentials.hasApiKey());
     if (!credentials.isConnected()) {
       main.text = '$(key) Kode-S: not connected';
       main.tooltip = credentials.missingReason();
@@ -567,13 +568,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       }),
     );
 
+  // Checks saved credentials with one small call, unless a test preset asks to skip it.
+  const checkSaved = async (preset: unknown, what: string) => {
+    if ((preset as { skipCheck?: boolean } | undefined)?.skipCheck) return;
+    const r = await claudeAdapter.checkSetup(kodespace.defaults().model);
+    if (r.ok) void ui.info(`${what} ${r.message}`);
+    else void ui.warn(`Credentials saved, but the check failed: ${r.message}`, 'Check Setup');
+  };
   reg('kodeS.connect', async (preset?: unknown) => {
     const ok = await credentials.connect(ui, preset as { apiKey?: string } | undefined);
-    if (ok && !(preset as { skipCheck?: boolean } | undefined)?.skipCheck) {
-      const r = await claudeAdapter.checkSetup(kodespace.defaults().model);
-      if (r.ok) void ui.info(`Connected. ${r.message}`);
-      else void ui.warn(`Credentials saved, but the check failed: ${r.message}`, 'Check Setup');
-    }
+    if (ok) await checkSaved(preset, 'Connected.');
+    return ok;
+  });
+  // Goes straight to the key input (no provider choice) and replaces the saved key.
+  reg('kodeS.updateApiKey', async (preset?: unknown) => {
+    const apiKey = (preset as { apiKey?: string } | undefined)?.apiKey;
+    let ok = true;
+    if (apiKey) await credentials.setApiKey(apiKey);
+    else ok = await credentials.promptApiKey(ui);
+    if (ok) await checkSaved(preset, 'API key updated.');
     return ok;
   });
   reg('kodeS.changeCredentials', () => vscode.commands.executeCommand('kodeS.connect'));

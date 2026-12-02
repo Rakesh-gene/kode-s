@@ -2,7 +2,7 @@
   "name": "kode-s",
   "displayName": "Kode-S",
   "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "publisher": "RakeshRajaiah",
   "author": {
     "name": "Rakesh-gene"
@@ -109,6 +109,12 @@
         "command": "kodeS.connect",
         "title": "Connect to Claude",
         "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.updateApiKey",
+        "title": "Update API Key",
+        "category": "Kode-S",
+        "icon": "$(key)"
       },
       {
         "command": "kodeS.changeCredentials",
@@ -393,6 +399,21 @@
           "group": "2_manage@3"
         },
         {
+          "command": "kodeS.updateApiKey",
+          "when": "view == kodeS.folders && kodeS.hasApiKey",
+          "group": "3_credentials@1"
+        },
+        {
+          "command": "kodeS.changeCredentials",
+          "when": "view == kodeS.folders && kodeS.connected",
+          "group": "3_credentials@2"
+        },
+        {
+          "command": "kodeS.removeApiKey",
+          "when": "view == kodeS.folders && kodeS.hasApiKey",
+          "group": "3_credentials@3"
+        },
+        {
           "command": "kodeS.addAgent",
           "when": "view == kodeS.agents && kodeS.hasKodespace",
           "group": "navigation"
@@ -581,7 +602,8 @@
             "foundry"
           ],
           "default": "anthropic",
-          "description": "Where Kode-S reaches Claude."
+          "order": 0,
+          "markdownDescription": "Where Kode-S reaches Claude.\n\nThe API key is not a setting: it is kept only in VS Code secret storage. [Update API key](command:kodeS.updateApiKey) · [Change credentials](command:kodeS.changeCredentials) · [Remove API key](command:kodeS.removeApiKey) · [Check setup](command:kodeS.checkSetup)"
         },
         "kodeS.bedrock.region": {
           "type": "string",

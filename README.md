@@ -39,7 +39,7 @@ For questions about your code and small changes, **Ask Kode-S** opens a chat ins
 ## Get started
 
 1. Install Kode-S from the Marketplace.
-2. Run **Kode-S: Connect to Claude** and paste your API key. It is stored only in VS Code secret storage. Kode-S checks it with one small call (and downloads the runtime the first time).
+2. Run **Kode-S: Connect to Claude** and paste your API key. It is stored only in VS Code secret storage. Kode-S checks it with one small call (and downloads the runtime the first time). To replace the key later, run **Kode-S: Update API Key**, or use the links under **Provider** in Settings (Extensions › Kode-S) or the Folders view's **…** menu.
 3. Run **Kode-S: Create Kodespace** and choose the folders a feature may touch. **Add Folder** adds any other local folder. Kodespaces are saved by name: **Open Kodespace** lists them in any window.
 4. Expand each folder in the **Folders** view and click **Set up commands…** to review its build and test commands. **Try commands** runs them once so you can see they work.
 5. Run **Kode-S: New Feature** and describe what you want. Answer Claude's questions, review the spec sheet, click **Approve spec**, then **Implement**.
@@ -92,9 +92,11 @@ When a folder has no build or test commands yet, or you just want the code writt
 | `kodeS.maxRepairCycles` | `3` | Automatic repair cycles after a failed proof (0 to 10; 0 turns automatic repair off, **Fix** still works) |
 | `kodeS.claudeExecutable` | empty | An installed `claude` to use instead of the downloaded runtime |
 
+The API key is not a setting: it stays in secret storage. The **Provider** setting links to **Update API key**, **Change credentials**, **Remove API key** and **Check setup**.
+
 ## Commands
 
-All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Ask Kode-S, Open Chat, Ask Kode-S About Selection, Show Requests, Review Request and Show Log. The Folders view adds **Ask Kode-S About This** on folders and files, and the Chats view has Rename, Delete and Stop.
+All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Update API Key, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Ask Kode-S, Open Chat, Ask Kode-S About Selection, Show Requests, Review Request and Show Log. The Folders view adds **Ask Kode-S About This** on folders and files, and the Chats view has Rename, Delete and Stop.
 
 ## Known limitations
 
@@ -107,7 +109,7 @@ All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Ch
 ## Troubleshooting
 
 - **"Kode-S could not download the Claude runtime"**: the download goes to `registry.npmjs.org` and uses VS Code's proxy settings. Retry with **Kode-S: Check Setup**, or set `kodeS.claudeExecutable` to an installed `claude`.
-- **"The API key was rejected"**: check the key in the Claude Console and run **Kode-S: Change Credentials**.
+- **"The API key was rejected"**: check the key in the Claude Console and run **Kode-S: Update API Key**.
 - **Anything else**: **Kode-S: Show Log** opens the full log (command output and diagnostics; keys are never printed).
 
 ## Develop

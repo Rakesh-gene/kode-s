@@ -34,6 +34,7 @@ Built from user testing after the milestones above; details are in [progress.md]
 | 0.2.4 | Detailed instructions for the starting agents; runs told to use each folder's `CLAUDE.md`, skills and subagents |
 | 0.2.5 | Features without proof; **Ask Kode-S** chats (read-only, commands and edits with approval); repair fixes continue their session; configurable repair cycles |
 | 0.2.6 | Model and reasoning effort chosen per chat |
+| 0.2.7 | **Update API Key**: replace the saved key from Settings, the Folders menu or the Command Palette |
 
 ## After version 1
 

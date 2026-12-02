@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.7
+
+- **Update the API key after connecting.** **Kode-S: Update API Key** goes straight to the masked key input and replaces the saved key, then checks it (Escape keeps the saved key). It is linked from the **Provider** setting in Settings (Extensions › Kode-S) and listed in the Folders view's **…** menu with Change Credentials and Remove API Key.
+
 ## 0.2.6
 
 - **Choose the model and reasoning effort per chat.** **Model** and **Reasoning** in the chat header override the agent's for that chat only; *Agent's* goes back to the agent's. The session continues and the change is noted. A model the runtime does not offer stops the message with what to do, and a newly chosen model that fails keeps the conversation instead of starting over.
