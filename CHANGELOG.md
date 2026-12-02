@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.6
 
 - **Choose the model and reasoning effort per chat.** **Model** and **Reasoning** in the chat header override the agent's for that chat only; *Agent's* goes back to the agent's. The session continues and the change is noted. A model the runtime does not offer stops the message with what to do, and a newly chosen model that fails keeps the conversation instead of starting over.
 - The model list is looked up in the background: chats open at once, a failed lookup is not retried for ten minutes, and a lookup gives up after 30 seconds. When the runtime can't list models, Model is a text box.

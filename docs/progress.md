@@ -96,6 +96,12 @@ Commands: `npm test` (unit), `npm run test:integration` (VS Code host), `npm run
   - **Fixes:** the feature chat stayed in its busy state after a run ended (panels now refresh on `runningChanged`); the header repeated the status; the Requests view repeated the tool name; a feature started while an acting chat answered was left in *planning*.
   - Seen in VS Code 1.143.1 (Playwright over CDP): the without-proof draft, approval, *implemented* and blocked cards; the chat welcome, an answer with file links, an edit request in the chat, the Chats view.
   - 193 unit + 41 integration tests green. Chat mode, resumed repair sessions and edits approved in an added folder are not yet run against the real runtime ([validation.md](validation.md) checks 12–17).
+- 2026-12-02: 0.2.6 (tag v0.2.6). **Model** and **Reasoning** per chat (override the agent's for that chat; the session continues and the change is noted). A code review of that change found, and this release fixes:
+  - **The chat page waited for the runtime's model list on every refresh**, and a failed lookup was never cached, so each refresh could start a runtime process (the extension host was once reported unresponsive in the integration run). The page now posts at once and refreshes when the list arrives; lookups share one call in flight, remember a failure for ten minutes and give up after 30 seconds (also the coordinator's model check).
+  - **Refreshes could post out of order** (an old cost after a new one): a refresh that finishes after a newer one now posts nothing, and values are read after the wait.
+  - **A chat's model was not checked against the runtime's models**, and a failure after choosing a new model was taken for an expired session (session dropped, restarted from history). Both fixed; a failed new choice keeps the conversation.
+  - Smaller: settings are validated before anything changes; no wait between the "not while answering" check and the change; a deleted agent resolves to `assistant` in the pickers and notes; open chats refresh when an agent is edited; Model is a text box when the runtime can't list models; Reasoning is off for models without an effort setting.
+  - 203 unit + 42 integration tests green.
 
 ## Notes
 
