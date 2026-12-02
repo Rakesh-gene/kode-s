@@ -44,6 +44,15 @@ export function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/** The promise's value, or a rejection after `ms` milliseconds (the work itself is not stopped). */
+export function withTimeout<T>(p: Promise<T>, ms: number, what = 'The operation'): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} took longer than ${Math.round(ms / 1000)} s.`)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
 export async function exists(p: string): Promise<boolean> {
   try {
     await fs.access(p);

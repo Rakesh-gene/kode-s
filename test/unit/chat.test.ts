@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ChatService, titleFrom, type Chat } from '../../src/core/chat';
+import { ChatService, chatModel, titleFrom, type Chat } from '../../src/core/chat';
 import { displayPath, summarizeInput } from '../../src/core/coordinator';
 import { addFolder, createKodespace } from '../../src/core/kodespace';
 import { Redactor } from '../../src/core/redact';
@@ -11,7 +11,7 @@ import { ScriptedAdapter, tempDir, waitFor, type Script } from './helpers';
 
 const node = process.execPath;
 
-async function harness(scripts: Script[], o: { noAssistant?: boolean; featureRunning?: string } = {}) {
+async function harness(scripts: Script[], o: { noAssistant?: boolean; featureRunning?: string; knownModels?: string[] } = {}) {
   const storage = await tempDir('kodes-chat-st-');
   const app = await tempDir('kodes-chat-app-');
   const web = await tempDir('kodes-chat-web-');
@@ -38,6 +38,7 @@ async function harness(scripts: Script[], o: { noAssistant?: boolean; featureRun
     contexts: async (aliases) => Object.fromEntries(aliases.map((a) => [a, `MAP OF ${a}`])),
     claudeConfig: async () => undefined,
     saveKodespace: (k) => store.writeKodespace(k),
+    knownModels: async () => o.knownModels,
   });
   return { chats, adapter, broker, store, app, web, state };
 }
@@ -185,6 +186,129 @@ describe('chats', () => {
     expect(await kinds(h.chats, chat.id)).toContain('status:Stopped.');
     await h.chats.send(chat.id, 'Quick one');
     expect((await kinds(h.chats, chat.id)).filter((x) => x.startsWith('text:'))).toEqual(['text:fine']);
+  });
+
+  it("a chat's model and effort override its agent's for its answers and can be reset to the agent's", async () => {
+    const h = await harness([answer('one'), answer('two'), answer('three')]);
+    const chat = await h.chats.create({ model: 'claude-sonnet-5-5', effort: 'high' });
+    const other = await h.chats.create();
+    await h.chats.send(chat.id, 'First');
+    expect(h.adapter.runs[0].agent).toMatchObject({ name: 'assistant', model: 'claude-sonnet-5-5', effort: 'high' });
+    expect((await h.chats.get(chat.id))!.runs[0]).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high' });
+    // The agent's profile is untouched, and another chat still answers with the agent's.
+    const ks = (await h.store.readKodespace())!;
+    expect(ks.agents.assistant).toMatchObject({ model: 'claude-opus-5-5', effort: 'medium' });
+    await h.chats.send(other.id, 'Other');
+    expect(h.adapter.runs[1].agent).toMatchObject({ model: 'claude-opus-5-5', effort: 'medium' });
+    // The choice is saved with the chat.
+    expect(await h.store.readChat<Chat>(chat.id)).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high' });
+
+    const reset = await h.chats.update(chat.id, { model: '', effort: '' });
+    expect(reset.model).toBeUndefined();
+    expect(reset.effort).toBeUndefined();
+    await h.chats.send(chat.id, 'Second');
+    expect(h.adapter.runs[2].agent).toMatchObject({ model: 'claude-opus-5-5', effort: 'medium' });
+    expect((await h.chats.get(chat.id))!.runs[1]).toMatchObject({ model: 'claude-opus-5-5', effort: 'medium' });
+  });
+
+  it('changing the model or effort keeps the session and is noted; not while answering', async () => {
+    const slow: Script = (ctl) => new Promise((resolve) => ctl.signal.addEventListener('abort', () => resolve({ finalMessage: '' })));
+    const h = await harness([answer('one'), answer('two'), slow]);
+    const chat = await h.chats.create();
+    await h.chats.send(chat.id, 'First');
+    await h.chats.update(chat.id, { effort: 'high' });
+    expect((await h.chats.get(chat.id))!.sessionId).toBe('session-0');
+    await h.chats.send(chat.id, 'Follow-up');
+    expect(h.adapter.runs[1]).toMatchObject({ resumeSessionId: 'session-0', prompt: 'Follow-up', agent: { effort: 'high' } });
+    expect(await kinds(h.chats, chat.id)).toContain('status:This chat now answers with claude-opus-5-5 at high effort.');
+    // Choosing what is already in effect notes nothing.
+    await h.chats.update(chat.id, { effort: 'high' });
+    expect((await kinds(h.chats, chat.id)).filter((x) => x.startsWith('status:This chat now answers'))).toHaveLength(1);
+
+    const sent = h.chats.send(chat.id, 'Take your time');
+    await waitFor(() => h.adapter.runs.length === 3);
+    await expect(h.chats.update(chat.id, { model: 'x' })).rejects.toThrow(/answering in this chat/);
+    await expect(h.chats.update(chat.id, { effort: 'low' })).rejects.toThrow(/answering in this chat/);
+    await h.chats.cancel(chat.id);
+    await sent;
+    await expect(h.chats.update(chat.id, { effort: 'extreme' as never })).rejects.toThrow(/Effort must be one of/);
+    expect((await h.chats.get(chat.id))!).toMatchObject({ effort: 'high' });
+    expect((await h.chats.get(chat.id))!.model).toBeUndefined();
+  });
+
+  it('a model the runtime does not offer stops the message before it runs, with what to do', async () => {
+    const h = await harness([answer('ok')], { knownModels: ['claude-opus-5-5', 'claude-sonnet-5-5'] });
+    const chosen = await h.chats.create({ model: 'claude-retired-4' });
+    await expect(h.chats.send(chosen.id, 'Hi')).rejects.toThrow(/^This chat's model "claude-retired-4" is not offered by the runtime \(claude-opus-5-5, claude-sonnet-5-5\)\. Choose another model/);
+    expect(h.adapter.runs).toHaveLength(0);
+    // The agent's own model is checked too, with the agent named.
+    const ks = (await h.store.readKodespace())!;
+    await h.store.writeKodespace({ ...ks, agents: { ...ks.agents, assistant: { ...ks.agents.assistant, model: 'claude-retired-4' } } });
+    const plain = await h.chats.create();
+    await expect(h.chats.send(plain.id, 'Hi')).rejects.toThrow(/^The agent "assistant" uses the model "claude-retired-4", which the runtime does not offer/);
+    // An offered model goes through.
+    await h.chats.update(plain.id, { model: 'claude-sonnet-5-5' });
+    await h.chats.send(plain.id, 'Hi');
+    expect(h.adapter.runs[0].agent.model).toBe('claude-sonnet-5-5');
+  });
+
+  it('when a newly chosen model or effort fails at start, the session is kept and the user is told why', async () => {
+    const fails: Script = async () => ({ status: 'failed', finalMessage: '', error: 'model not available for this key', costUsd: 0 });
+    const h = await harness([answer('one'), fails, fails, answer('two')]);
+    const chat = await h.chats.create();
+    await h.chats.send(chat.id, 'First');
+    await h.chats.update(chat.id, { model: 'claude-sonnet-5-5' });
+    await h.chats.send(chat.id, 'Second');
+    // Not taken for an expired session: no fresh session, nothing deleted.
+    expect(h.adapter.runs).toHaveLength(2);
+    expect((await h.chats.get(chat.id))!.sessionId).toBe('session-0');
+    const t = await kinds(h.chats, chat.id);
+    expect(t).toContain("error:Claude could not answer with claude-sonnet-5-5 at medium effort: model not available for this key. The conversation is kept: choose another model or effort (or the agent's) and send again.");
+    expect(t.some((x) => x.includes('could not be continued'))).toBe(false);
+    // Trying the same choice again fails the same way, and still keeps the session.
+    await h.chats.send(chat.id, 'Third');
+    expect(h.adapter.runs).toHaveLength(3);
+    expect((await h.chats.get(chat.id))!.sessionId).toBe('session-0');
+    // Back to the agent's model: the same session continues.
+    await h.chats.update(chat.id, { model: '' });
+    await h.chats.send(chat.id, 'Fourth');
+    expect(h.adapter.runs[3]).toMatchObject({ resumeSessionId: 'session-0', prompt: 'Fourth', agent: { model: 'claude-opus-5-5' } });
+  });
+
+  it('a rejected settings change leaves the chat as it was', async () => {
+    const h = await harness([]);
+    const chat = await h.chats.create();
+    await expect(h.chats.update(chat.id, { model: 'claude-sonnet-5-5', effort: 'high', budgetUsd: 0 })).rejects.toThrow(/budget must be more than/);
+    await expect(h.chats.update(chat.id, { effort: 'extreme' as never, model: 'claude-sonnet-5-5' })).rejects.toThrow(/Effort must be one of/);
+    const c = (await h.chats.get(chat.id))!;
+    expect(c.model).toBeUndefined();
+    expect(c.effort).toBeUndefined();
+    expect(c.budgetUsd).toBe(2);
+    expect((await kinds(h.chats, chat.id)).filter((x) => x.startsWith('status:'))).toEqual([]);
+  });
+
+  it('changes made at the same time are each noted once, from what was in effect before them', async () => {
+    const h = await harness([]);
+    const chat = await h.chats.create();
+    await Promise.all([h.chats.update(chat.id, { model: 'claude-sonnet-5-5' }), h.chats.update(chat.id, { effort: 'high' })]);
+    const notes = (await kinds(h.chats, chat.id)).filter((x) => x.startsWith('status:This chat now answers')).sort();
+    // Whichever change lands first, each note starts from what the other left, so they differ and end at both changes.
+    const modelFirst = ['status:This chat now answers with claude-sonnet-5-5 at high effort.', 'status:This chat now answers with claude-sonnet-5-5 at medium effort.'];
+    const effortFirst = ['status:This chat now answers with claude-opus-5-5 at high effort.', 'status:This chat now answers with claude-sonnet-5-5 at high effort.'];
+    expect([modelFirst, effortFirst]).toContainEqual(notes);
+    expect(await h.chats.get(chat.id)).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high' });
+  });
+
+  it("a chat whose agent was deleted answers with the assistant's model, and says so", async () => {
+    const h = await harness([answer('ok')]);
+    const chat = await h.chats.create({ agent: 'reviewer' });
+    await h.chats.update(chat.id, { effort: 'high' });
+    expect(await kinds(h.chats, chat.id)).toContain('status:This chat now answers with claude-opus-5-5 at high effort.');
+    await h.chats.send(chat.id, 'Hi');
+    expect(h.adapter.runs[0].agent).toMatchObject({ name: 'assistant', model: 'claude-opus-5-5', effort: 'high' });
+    const ks = (await h.store.readKodespace())!;
+    expect(chatModel(ks, { agent: 'reviewer' })).toEqual({ model: 'claude-opus-5-5', effort: 'medium' });
+    expect(chatModel(ks, { agent: 'coder', model: 'm' })).toEqual({ model: 'm', effort: 'high' });
   });
 
   it('chats are saved with their transcript; another window lists them; delete removes them', async () => {

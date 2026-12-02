@@ -40,7 +40,7 @@ import type {
   TaskRun,
 } from './types';
 import { ACTIVE_STATUSES } from './types';
-import { Emitter, newId, nowIso, stableStringify, tail } from './util';
+import { Emitter, newId, nowIso, stableStringify, tail, withTimeout } from './util';
 import { readReportText } from './reports';
 
 /** The default number of automatic repair cycles per approval (setting `kodeS.maxRepairCycles`). */
@@ -769,6 +769,11 @@ export class Coordinator {
   }
 
   /** The project maps (and test inventories) of the given folders, rendered for a chat prompt. */
+  /** The model IDs the runtime offers (cached for ten minutes), or undefined when it can't tell. For chats. */
+  knownModelIds(): Promise<string[] | undefined> {
+    return this.knownModels();
+  }
+
   async contextTexts(aliases: string[], budgetChars: number): Promise<Record<string, string | undefined>> {
     const { ks, setups } = await this.context();
     return (await this.folderContexts(ks, setups, aliases, budgetChars)).texts;
@@ -1201,19 +1206,30 @@ export class Coordinator {
   }
 
   private modelCache: { at: number; ids: string[] | undefined; adapter: AgentAdapter } | undefined;
+  private modelLookup: { adapter: AgentAdapter; ids: Promise<string[] | undefined> } | undefined;
 
-  /** Models the runtime offers, cached for ten minutes. Unknown when the runtime can't tell. */
+  /**
+   * Models the runtime offers, cached for ten minutes (a failure too). Unknown when the runtime
+   * can't tell or does not answer within 30 seconds. Callers at the same time share one lookup.
+   */
   private async knownModels(): Promise<string[] | undefined> {
     const adapter = this.d.adapter;
     if (!adapter.listModels) return undefined;
     if (this.modelCache && this.modelCache.adapter === adapter && Date.now() - this.modelCache.at < 600_000) return this.modelCache.ids;
-    let ids: string[] | undefined;
-    try {
-      ids = (await adapter.listModels()).map((m) => m.id);
-    } catch {
-      ids = undefined;
-    }
-    this.modelCache = { at: Date.now(), ids, adapter };
+    if (this.modelLookup?.adapter === adapter) return this.modelLookup.ids;
+    const ids = (async () => {
+      let found: string[] | undefined;
+      try {
+        found = (await withTimeout(adapter.listModels!(), 30_000, 'Listing the models')).map((m) => m.id);
+      } catch {
+        found = undefined;
+      }
+      this.modelCache = { at: Date.now(), ids: found, adapter };
+      return found;
+    })().finally(() => {
+      if (this.modelLookup?.ids === ids) this.modelLookup = undefined;
+    });
+    this.modelLookup = { adapter, ids };
     return ids;
   }
 

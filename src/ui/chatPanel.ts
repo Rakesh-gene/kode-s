@@ -2,13 +2,14 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { Decision } from '../core/agent';
-import type { Chat, ChatService } from '../core/chat';
+import { chatAgentName, type Chat, type ChatService } from '../core/chat';
 import type { ActivityEntry } from '../core/coordinator';
 import type { RequestBroker } from '../core/requests';
-import type { Kodespace } from '../core/types';
+import { EFFORTS, type Effort, type Kodespace } from '../core/types';
 import { describeAccess } from '../core/prompts';
 import { PANEL_CSS, requestView, TRANSCRIPT_JS, validDecision } from './chatView';
 import { recordTraffic } from './featurePanel';
+import type { ModelChoice } from './kodespaceService';
 import { csp, nonce } from './ui';
 
 type InMsg =
@@ -19,7 +20,7 @@ type InMsg =
   | { type: 'decide'; requestId: string; decision: Decision }
   | { type: 'previewDiff'; requestId: string }
   | { type: 'openFile'; path: string; line?: number }
-  | { type: 'settings'; agent?: string; focus?: string; commands?: boolean; edits?: boolean; budgetUsd?: number };
+  | { type: 'settings'; agent?: string; model?: string; effort?: Effort | ''; focus?: string; commands?: boolean; edits?: boolean; budgetUsd?: number };
 
 const str = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max;
 
@@ -48,6 +49,9 @@ function validate(m: unknown): InMsg | undefined {
     case 'settings': {
       const out: InMsg = { type: 'settings' };
       if (o.agent !== undefined) { if (!str(o.agent, 100)) return undefined; out.agent = o.agent; }
+      // '' chooses the agent's model or effort again.
+      if (o.model !== undefined) { if (!str(o.model, 100)) return undefined; out.model = o.model; }
+      if (o.effort !== undefined) { if (o.effort !== '' && !EFFORTS.includes(o.effort as Effort)) return undefined; out.effort = o.effort as Effort | ''; }
       if (o.focus !== undefined) { if (!str(o.focus, 100)) return undefined; out.focus = o.focus; }
       if (o.commands !== undefined) { if (typeof o.commands !== 'boolean') return undefined; out.commands = o.commands; }
       if (o.edits !== undefined) { if (typeof o.edits !== 'boolean') return undefined; out.edits = o.edits; }
@@ -69,6 +73,10 @@ export interface ChatPanelDeps {
   /** Connected and a kodespace is open; otherwise it tells the user and returns false. */
   ensureReady: () => Promise<boolean>;
   previewRequest: (requestId: string) => Promise<void>;
+  /** Asks the runtime for its models (cached, shared and time-limited by the caller), for the Model picker. */
+  modelChoices: () => Promise<ModelChoice[] | undefined>;
+  /** The models already known, without asking the runtime. */
+  cachedModels: () => ModelChoice[] | undefined;
   /** Opens New Feature with this description, for the user to edit and send. */
   toFeature: (description: string) => void;
   /** Called when a chat could not take the message (busy, budget, a feature running…). */
@@ -85,17 +93,23 @@ const DRAFT = '__draft__';
 
 /**
  * A chat with Claude about the kodespace folders: messages, the answers as Claude writes them,
- * its questions and permission requests inline, and the chat's settings (agent, working folder,
- * whether it may run commands or edit files, budget).
+ * its questions and permission requests inline, and the chat's settings (agent, model, reasoning
+ * effort, working folder, whether it may run commands or edit files, budget).
  */
 export class ChatPanel {
   private static panels = new Map<string, ChatPanel>();
   private readonly disposables: vscode.Disposable[] = [];
   private chatId: string | undefined;
   /** A draft's settings until its first message creates the chat. */
-  private draft: { agent: string; focus?: string; commands: boolean; edits: boolean; budgetUsd?: number } = { agent: 'assistant', commands: false, edits: false };
+  private draft: { agent: string; model?: string; effort?: Effort; focus?: string; commands: boolean; edits: boolean; budgetUsd?: number } = { agent: 'assistant', commands: false, edits: false };
   private prefill: string | undefined;
   private closed = false;
+  /** Whether this page has asked for the model list (once: the answer, or a failure, is cached). */
+  private modelsAsked = false;
+  /** Increases with every refresh, so a refresh that finishes after a newer one posts nothing. */
+  private refreshSeq = 0;
+  /** The latest cost reported for this chat, including the answer under way. */
+  private lastCost: number | undefined;
 
   /** Opens (or reveals) a saved chat. */
   static show(chatId: string, deps: ChatPanelDeps): ChatPanel {
@@ -183,18 +197,42 @@ export class ChatPanel {
 
   async refresh(liveCost?: number): Promise<void> {
     if (this.closed) return;
+    const seq = ++this.refreshSeq;
+    if (liveCost !== undefined) this.lastCost = liveCost;
+    // The model list is never waited for: the page shows what is known now and is refreshed when
+    // the list arrives (asking the runtime can take seconds, or fail).
+    if (!this.modelsAsked) {
+      this.modelsAsked = true;
+      void this.deps.modelChoices().then(
+        (m) => m && void this.refresh(),
+        () => undefined,
+      );
+    }
+    const chat = this.chatId ? await this.deps.chats.get(this.chatId) : undefined;
+    // A newer refresh has started meanwhile: it posts the newer state.
+    if (this.closed || seq !== this.refreshSeq) return;
+    if (this.chatId && !chat) return;
+    // Everything below is read after the wait, so it is current when posted.
     const ks = this.deps.ks();
     const folders = Object.keys(ks?.folders ?? {});
     const agents = Object.keys(ks?.agents ?? {}).filter((n) => n !== 'planner' && n !== 'diagnoser');
     if (!agents.includes('assistant')) agents.unshift('assistant');
-    const featureRunning = this.deps.featureRunning();
-    const base = { type: 'state', folders, agents, featureRunning: !!featureRunning };
+    const known = this.deps.cachedModels();
+    // null: the runtime's list is not known (the page offers a text box instead of a list).
+    const models = known ? known.map((m) => ({ id: m.id, name: m.name, supportsEffort: m.supportsEffort !== false })) : null;
+    const base = { type: 'state', folders, agents, models, efforts: EFFORTS, featureRunning: !!this.deps.featureRunning() };
+    // The chat's own model and effort (null: the agent's), and those of the agent it answers with
+    // (the assistant when its own agent was deleted), for the pickers' first option.
+    const choice = (agent: string, model: string | undefined, effort: Effort | undefined) => {
+      const profile = ks?.agents[chatAgentName(ks, agent)];
+      return { model: model ?? null, effort: effort ?? null, agentModel: profile?.model ?? null, agentEffort: profile?.effort ?? null };
+    };
     if (!this.chatId) {
       const d = this.draft;
       this.post({
         ...base,
         draft: true,
-        chat: { title: 'Ask Kode-S', agent: d.agent, focus: d.focus ?? folders[0], access: { commands: d.commands, edits: d.edits }, budgetUsd: d.budgetUsd ?? this.deps.defaultBudgetUsd(), costUsd: 0 },
+        chat: { title: 'Ask Kode-S', agent: d.agent, ...choice(d.agent, d.model, d.effort), focus: d.focus ?? folders[0], access: { commands: d.commands, edits: d.edits }, budgetUsd: d.budgetUsd ?? this.deps.defaultBudgetUsd(), costUsd: 0 },
         accessText: describeAccess({ commands: d.commands, edits: d.edits }),
         busy: false,
         requests: [],
@@ -202,13 +240,12 @@ export class ChatPanel {
       });
       return;
     }
-    const chat = await this.deps.chats.get(this.chatId);
-    if (!chat || this.closed) return;
+    if (!chat) return;
     this.panel.title = `Kode-S: ${chat.title}`;
     this.post({
       ...base,
       draft: false,
-      chat: { id: chat.id, title: chat.title, agent: chat.agent, focus: chat.focus ?? folders[0], access: chat.access, budgetUsd: chat.budgetUsd, costUsd: liveCost ?? chat.costUsd },
+      chat: { id: chat.id, title: chat.title, agent: chat.agent, ...choice(chat.agent, chat.model, chat.effort), focus: chat.focus ?? folders[0], access: chat.access, budgetUsd: chat.budgetUsd, costUsd: this.lastCost ?? chat.costUsd },
       accessText: describeAccess(chat.access),
       busy: this.deps.chats.isRunning(chat.id),
       requests: this.deps.broker.pending().filter((r) => r.ownerId === chat.id).map(requestView),
@@ -266,7 +303,7 @@ export class ChatPanel {
     if (!(await this.deps.ensureReady())) return;
     if (!this.chatId) {
       const d = this.draft;
-      const chat = await this.deps.chats.create({ agent: d.agent, focus: d.focus, access: { commands: d.commands, edits: d.edits }, budgetUsd: d.budgetUsd });
+      const chat = await this.deps.chats.create({ agent: d.agent, model: d.model, effort: d.effort, focus: d.focus, access: { commands: d.commands, edits: d.edits }, budgetUsd: d.budgetUsd });
       ChatPanel.panels.delete(DRAFT);
       ChatPanel.panels.set(chat.id, this);
       this.chatId = chat.id;
@@ -283,13 +320,21 @@ export class ChatPanel {
     if (!this.chatId) {
       const d = this.draft;
       if (m.agent !== undefined) d.agent = m.agent;
+      if (m.model !== undefined) {
+        if (m.model.trim()) d.model = m.model.trim();
+        else delete d.model;
+      }
+      if (m.effort !== undefined) {
+        if (m.effort) d.effort = m.effort;
+        else delete d.effort;
+      }
       if (m.focus !== undefined) d.focus = m.focus;
       if (m.commands !== undefined) d.commands = m.commands;
       if (m.edits !== undefined) d.edits = m.edits;
       if (m.budgetUsd !== undefined) d.budgetUsd = m.budgetUsd;
       return;
     }
-    await this.deps.chats.update(this.chatId, { agent: m.agent, focus: m.focus, access, budgetUsd: m.budgetUsd });
+    await this.deps.chats.update(this.chatId, { agent: m.agent, model: m.model, effort: m.effort, focus: m.focus, access, budgetUsd: m.budgetUsd });
   }
 
   /** Opens a file Claude referred to, if it is in a kodespace folder (relative to a folder, or `alias/…`). */
@@ -353,6 +398,7 @@ export function chatHtml(webview: vscode.Webview, n: string): string {
 <style nonce="${n}">
 ${PANEL_CSS}
   .controls { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 6px 0 8px; font-size: .92em; }
+  .w12 { width: 12em; } [hidden] { display: none !important; }
   .controls label { display: inline-flex; gap: 4px; align-items: center; }
   .note { font-size: .88em; color: var(--vscode-editorWarning-foreground); margin-bottom: 6px; }
   .examples li { margin: 2px 0; }
@@ -363,6 +409,8 @@ ${PANEL_CSS}
   <div class="meta" id="meta"></div>
   <div class="controls">
     <label title="The agent that answers">Agent <select id="agent"></select></label>
+    <label title="The model that answers in this chat">Model <select id="model"></select><input id="modelText" class="w12" type="text" hidden title="The runtime did not list its models: type a model ID, or leave it empty for the agent's"></label>
+    <label title="How much the model thinks before answering. Higher is slower and costs more.">Reasoning <select id="effort"></select></label>
     <label title="The folder Claude works in: its CLAUDE.md is loaded and its declared commands may run. All folders are readable.">Working folder <select id="focus"></select></label>
     <label title="Claude may run commands. The working folder's declared commands run without asking; anything else asks you."><input type="checkbox" id="commands"> Allow commands</label>
     <label title="Claude may edit files in the kodespace folders. You approve every edit, with a diff."><input type="checkbox" id="edits"> Allow edits (you approve each)</label>
@@ -398,6 +446,9 @@ ${TRANSCRIPT_JS}
   $('toFeature').addEventListener('click', () => send('toFeature'));
   $('showSteps').addEventListener('change', renderChat);
   $('agent').addEventListener('change', () => send('settings', { agent: $('agent').value }));
+  $('model').addEventListener('change', () => send('settings', { model: $('model').value }));
+  $('modelText').addEventListener('change', () => send('settings', { model: $('modelText').value.trim() }));
+  $('effort').addEventListener('change', () => send('settings', { effort: $('effort').value }));
   $('focus').addEventListener('change', () => send('settings', { focus: $('focus').value }));
   $('commands').addEventListener('change', () => send('settings', { commands: $('commands').checked }));
   $('edits').addEventListener('change', () => send('settings', { edits: $('edits').checked }));
@@ -411,17 +462,46 @@ ${TRANSCRIPT_JS}
     }
     select.value = current;
   }
+  // Like options(), with [value, label] pairs.
+  function labelledOptions(select, pairs, current) {
+    const key = pairs.map((p) => p[0] + '=' + p[1]).join('|');
+    if (select.dataset.values !== key) {
+      select.textContent = '';
+      for (const p of pairs) select.append(el('option', { value: p[0] }, p[1]));
+      select.dataset.values = key;
+    }
+    select.value = current;
+  }
+  function agentsChoice(value) { return "Agent's" + (value ? ' (' + value + ')' : ''); }
 
   function renderHeader() {
     const c = state.chat;
     $('title').textContent = state.draft ? 'Ask Kode-S' : c.title;
     $('meta').textContent = (state.busy ? 'Claude is answering · ' : '') + 'May ' + state.accessText + ' · cost ' + money(c.costUsd) + ' of ' + money(c.budgetUsd);
     options($('agent'), state.agents, c.agent);
+    // When the runtime's models are not known, the model is typed (empty: the agent's).
+    const listed = Array.isArray(state.models);
+    $('model').hidden = !listed; $('modelText').hidden = listed;
+    if (listed) {
+      // The chat's own model is offered even if the runtime does not list it.
+      const modelIds = state.models.map((m) => m.id);
+      if (c.model && !modelIds.includes(c.model)) modelIds.push(c.model);
+      labelledOptions($('model'), [['', agentsChoice(c.agentModel)]].concat(modelIds.map((id) => [id, id])), c.model || '');
+    } else {
+      $('modelText').placeholder = agentsChoice(c.agentModel);
+      if (document.activeElement !== $('modelText')) $('modelText').value = c.model || '';
+    }
+    labelledOptions($('effort'), [['', agentsChoice(c.agentEffort)]].concat((state.efforts || []).map((e) => [e, e])), c.effort || '');
+    // Some models have no reasoning effort setting: then the picker is off.
+    const inUse = listed && state.models.find((m) => m.id === (c.model || c.agentModel));
+    const noEffort = !!inUse && inUse.supportsEffort === false;
+    $('effort').title = noEffort ? (c.model || c.agentModel) + ' has no reasoning effort setting.' : 'How much the model thinks before answering. Higher is slower and costs more.';
     options($('focus'), state.folders, c.focus);
     $('commands').checked = !!c.access.commands; $('edits').checked = !!c.access.edits;
     if (document.activeElement !== $('budget')) $('budget').value = c.budgetUsd;
     // Settings change between messages, not during an answer.
-    for (const id of ['agent', 'focus', 'commands', 'edits']) $(id).disabled = state.busy;
+    for (const id of ['agent', 'model', 'modelText', 'effort', 'focus', 'commands', 'edits']) $(id).disabled = state.busy;
+    if (noEffort) $('effort').disabled = true;
     $('stop').hidden = !state.busy;
     $('toFeature').hidden = state.draft;
     $('note').textContent = state.featureRunning && (c.access.commands || c.access.edits)

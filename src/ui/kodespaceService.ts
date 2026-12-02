@@ -17,7 +17,7 @@ import {
 } from '../core/kodespace';
 import type { KodespaceRegistry, SavedKodespace } from '../core/kodespaceRegistry';
 import type { Store } from '../core/store';
-import { writeFileAtomic } from '../core/util';
+import { withTimeout, writeFileAtomic } from '../core/util';
 import type { AgentProfile, Effort, FolderSetup, Kodespace, Spec } from '../core/types';
 import { EFFORTS } from '../core/types';
 import type { Ui } from './ui';
@@ -25,7 +25,12 @@ import type { Ui } from './ui';
 export interface ModelChoice {
   id: string;
   name: string;
+  /** False when the runtime says the model has no reasoning effort setting. */
+  supportsEffort?: boolean;
 }
+
+/** How long a failed model lookup is remembered before the runtime is asked again. */
+const MODEL_RETRY_MS = 600_000;
 
 export interface KodespaceServiceDeps {
   store: Store;
@@ -59,6 +64,9 @@ export class KodespaceService {
   private ks: Kodespace | undefined;
   private id: string | undefined;
   private models: ModelChoice[] | undefined;
+  /** When the last lookup ended (a failure is remembered for MODEL_RETRY_MS), and the one under way. */
+  private modelsTriedAt = 0;
+  private modelsLoading: Promise<ModelChoice[] | undefined> | undefined;
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
   private readonly store: Store;
@@ -391,16 +399,34 @@ export class KodespaceService {
 
   // ---- agents
 
-  /** The models the runtime reports. Cached; refreshed on demand. */
+  /**
+   * The models the runtime reports. A list is cached until refreshed on demand; a failure is
+   * remembered for ten minutes, so pages that ask often don't start the runtime each time.
+   * Callers at the same time share one lookup, which gives up after 30 seconds.
+   */
   async modelChoices(refresh = false): Promise<ModelChoice[] | undefined> {
-    if (this.models && !refresh) return this.models;
+    if (!refresh && this.models) return this.models;
+    if (!refresh && this.modelsTriedAt && Date.now() - this.modelsTriedAt < MODEL_RETRY_MS) return undefined;
+    if (this.modelsLoading) return this.modelsLoading;
     const a = this.adapter();
     if (!a.listModels) return undefined;
-    try {
-      this.models = (await a.listModels()).map((m) => ({ id: m.id, name: m.name }));
-    } catch {
-      this.models = undefined;
-    }
+    const loading = (async () => {
+      try {
+        this.models = (await withTimeout(a.listModels!(), 30_000, 'Listing the models')).map((m) => ({ id: m.id, name: m.name, ...(m.supportsEffort === false ? { supportsEffort: false } : {}) }));
+      } catch {
+        this.models = undefined;
+      }
+      this.modelsTriedAt = Date.now();
+      return this.models;
+    })().finally(() => {
+      if (this.modelsLoading === loading) this.modelsLoading = undefined;
+    });
+    this.modelsLoading = loading;
+    return loading;
+  }
+
+  /** The models already known, without asking the runtime (undefined when none are known yet). */
+  cachedModelChoices(): ModelChoice[] | undefined {
     return this.models;
   }
 

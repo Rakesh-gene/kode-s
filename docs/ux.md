@@ -57,9 +57,10 @@ For everything that is not a feature: questions about the code, finding things, 
 
 1. **Ask Kode-S** (`+` in the Chats view, or the command) opens an empty chat with examples. **Ask Kode-S About This** on a folder or file in the Folders view, and **Ask Kode-S About Selection** in the editor, open one with the reference (and the selected code) already typed, and that folder as the working folder.
 2. The first message gives Claude the folders, their project maps and their own Claude setup. Follow-ups continue the same session, so Claude remembers the conversation. If the session can't be continued (for example after a long break), a new one starts with the conversation so far.
-3. A chat **reads only** by default. **Allow commands** lets Claude run commands: the working folder's declared commands without asking, anything else after you allow it. **Allow edits** lets Claude change files in any kodespace folder, each edit only after you allow it (with **View diff**). Claude is told when these change. While a feature runs, a chat can only read, and while a chat that may act is answering, no feature starts.
-4. **Turn into feature…** opens New Feature with what you asked and Claude's last answer as the description, to edit and send.
-5. Chats are saved with the kodespace. The budget per chat defaults to `kodeS.chatBudgetUsd`; when it is spent, raise it in the header to continue.
+3. **Model** and **Reasoning** in the chat header choose the model and reasoning effort for this chat only; *Agent's* (the default) uses the agent's. They change between answers, not during one; the session continues and the change is noted in the transcript. The list is the runtime's models; when the runtime can't list them, Model is a text box (empty for the agent's). Reasoning is off for a model the runtime says has no effort setting. A model the runtime does not offer stops the message with what to do, and if a newly chosen model or effort fails at start, the conversation is kept so another can be chosen.
+4. A chat **reads only** by default. **Allow commands** lets Claude run commands: the working folder's declared commands without asking, anything else after you allow it. **Allow edits** lets Claude change files in any kodespace folder, each edit only after you allow it (with **View diff**). Claude is told when these change. While a feature runs, a chat can only read, and while a chat that may act is answering, no feature starts.
+5. **Turn into feature…** opens New Feature with what you asked and Claude's last answer as the description, to edit and send.
+6. Chats are saved with the kodespace. The budget per chat defaults to `kodeS.chatBudgetUsd`; when it is spent, raise it in the header to continue.
 
 ## Commands
 

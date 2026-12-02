@@ -199,6 +199,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     contexts: (aliases) => coordinator.contextTexts(aliases, TASK_BUDGET_CHARS),
     claudeConfig: (p) => folderClaudeConfig(p),
     saveKodespace: (ks) => kodespace.save(ks),
+    knownModels: () => coordinator.knownModelIds(),
     log: (l) => log.line(l),
   });
   chatsRef = chats;
@@ -286,6 +287,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       agentsTree.refresh();
       void coordinator.specChangedAll();
       FeaturePanel.refreshAll();
+      // A chat's pickers show its agent's model and effort, which may just have changed.
+      ChatPanel.refreshAll();
     }),
     { dispose: coordinator.featureChanged.on((f) => {
         liveCost = { id: f.id, cost: f.costUsd };
@@ -498,6 +501,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     defaultBudgetUsd: () => config().get<number>('chatBudgetUsd', 2),
     ensureReady,
     previewRequest: (id) => requests.previewDiff(id),
+    modelChoices: () => kodespace.modelChoices(),
+    cachedModels: () => kodespace.cachedModelChoices(),
     toFeature: (description) => FeaturePanel.showDraft(panelDeps, description),
     onError: (message) => {
       log.line(`Chat: ${message}`);

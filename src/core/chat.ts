@@ -5,7 +5,7 @@ import { chatAccessNote, chatFirstPrompt, chatRole, describeAccess, type FolderC
 import type { Redactor } from './redact';
 import type { RequestBroker } from './requests';
 import type { Store } from './store';
-import type { FolderSetup, Kodespace, TaskRun } from './types';
+import { EFFORTS, type Effort, type FolderSetup, type Kodespace, type TaskRun } from './types';
 import { Emitter, newId, nowIso, tail } from './util';
 
 /** A conversation with Claude about the kodespace folders: no spec, approval or proof. */
@@ -16,6 +16,10 @@ export interface Chat {
   updatedAt: string;
   /** The agent that answers (default `assistant`). */
   agent: string;
+  /** The model this chat answers with, instead of its agent's. Unset: the agent's. */
+  model?: string;
+  /** The reasoning effort this chat answers with, instead of its agent's. Unset: the agent's. */
+  effort?: Effort;
   /** The folder the chat runs in: its CLAUDE.md loads and its declared commands may run. Default: the first folder. */
   focus?: string;
   access: ChatAccess;
@@ -48,7 +52,20 @@ export interface ChatDeps {
   claudeConfig: (folderPath: string) => Promise<FolderConfigInfo | undefined>;
   /** Saves a kodespace that gained the assistant agent. */
   saveKodespace: (ks: Kodespace) => Promise<void>;
+  /** The model IDs the runtime offers (cached), or undefined when it can't tell. */
+  knownModels?: () => Promise<string[] | undefined>;
   log?: (line: string) => void;
+}
+
+/** The agent a chat answers with: its own, or `assistant` when that agent no longer exists. */
+export function chatAgentName(ks: Kodespace | undefined, agent: string): string {
+  return ks?.agents[agent] ? agent : 'assistant';
+}
+
+/** The model and effort a chat answers with: its own choice, else its agent's. */
+export function chatModel(ks: Kodespace | undefined, chat: Pick<Chat, 'agent' | 'model' | 'effort'>): { model?: string; effort?: Effort } {
+  const profile = ks?.agents[chatAgentName(ks, chat.agent)];
+  return { model: chat.model ?? profile?.model, effort: chat.effort ?? profile?.effort };
 }
 
 const DEFAULT_TITLE = 'New chat';
@@ -121,13 +138,17 @@ export class ChatService {
 
   // ---------------------------------------------------------------- lifecycle
 
-  async create(o: { title?: string; agent?: string; focus?: string; access?: Partial<ChatAccess>; budgetUsd?: number } = {}): Promise<Chat> {
+  async create(o: { title?: string; agent?: string; model?: string; effort?: Effort; focus?: string; access?: Partial<ChatAccess>; budgetUsd?: number } = {}): Promise<Chat> {
+    const model = o.model !== undefined ? checkModel(o.model) : undefined;
+    if (o.effort) checkEffort(o.effort);
     const chat: Chat = {
       id: `chat-${newId()}`,
       title: o.title?.trim() || DEFAULT_TITLE,
       createdAt: nowIso(),
       updatedAt: nowIso(),
       agent: o.agent ?? 'assistant',
+      ...(model ? { model } : {}),
+      ...(o.effort ? { effort: o.effort } : {}),
       ...(o.focus ? { focus: o.focus } : {}),
       access: { commands: !!o.access?.commands, edits: !!o.access?.edits },
       budgetUsd: o.budgetUsd ?? this.d.settings().chatBudgetUsd,
@@ -139,12 +160,33 @@ export class ChatService {
   }
 
   /** Changes a chat's settings between messages. A new access is announced to Claude with the next message. */
-  async update(id: string, patch: { title?: string; agent?: string; focus?: string; access?: Partial<ChatAccess>; budgetUsd?: number }): Promise<Chat> {
+  async update(
+    id: string,
+    patch: { title?: string; agent?: string; model?: string; effort?: Effort | ''; focus?: string; access?: Partial<ChatAccess>; budgetUsd?: number },
+  ): Promise<Chat> {
+    const choosing = patch.model !== undefined || patch.effort !== undefined || patch.agent !== undefined;
+    // Everything that needs a wait comes first: from the "not while answering" check to the
+    // change itself nothing awaits, so another update or a send can't slip in between.
+    const ks = choosing ? await this.d.store.readKodespace().catch(() => undefined) : undefined;
     const chat = await this.must(id);
-    if (this.running.has(id) && (patch.agent !== undefined || patch.focus !== undefined || patch.access !== undefined)) {
+    if (this.running.has(id) && (patch.agent !== undefined || patch.model !== undefined || patch.effort !== undefined || patch.focus !== undefined || patch.access !== undefined)) {
       throw new Error('Claude is answering in this chat. Change its settings when it has finished, or stop it.');
     }
+    // Check every value before changing anything, so a rejected change leaves the chat as it was.
+    const model = patch.model !== undefined ? checkModel(patch.model) : undefined;
+    if (patch.effort) checkEffort(patch.effort);
+    if (patch.budgetUsd !== undefined && !(patch.budgetUsd > 0)) throw new Error('The budget must be more than $0.');
+    const before = choosing ? chatModel(ks, chat) : undefined;
     if (patch.title !== undefined) chat.title = patch.title.trim() || chat.title;
+    // A new model or effort continues the session: the conversation carries over.
+    if (patch.model !== undefined) {
+      if (model) chat.model = model;
+      else delete chat.model;
+    }
+    if (patch.effort !== undefined) {
+      if (patch.effort) chat.effort = patch.effort;
+      else delete chat.effort;
+    }
     if (patch.agent !== undefined) chat.agent = patch.agent;
     if (patch.focus !== undefined) {
       // The working folder decides which CLAUDE.md is loaded, so a new one starts a new session.
@@ -152,12 +194,13 @@ export class ChatService {
       chat.focus = patch.focus;
     }
     if (patch.access) chat.access = { commands: patch.access.commands ?? chat.access.commands, edits: patch.access.edits ?? chat.access.edits };
-    if (patch.budgetUsd !== undefined) {
-      if (!(patch.budgetUsd > 0)) throw new Error('The budget must be more than $0.');
-      chat.budgetUsd = patch.budgetUsd;
-    }
+    if (patch.budgetUsd !== undefined) chat.budgetUsd = patch.budgetUsd;
+    const after = before ? chatModel(ks, chat) : undefined;
     await this.save(chat);
     if (patch.access) this.entry(id, 'status', `This chat may now ${describeAccess(chat.access)}.`);
+    if (before && after && (before.model !== after.model || before.effort !== after.effort)) {
+      this.entry(id, 'status', `This chat now answers with ${after.model ?? "its agent's model"} at ${after.effort ?? "its agent's"} effort.`);
+    }
     return chat;
   }
 
@@ -220,7 +263,21 @@ export class ChatService {
     const aliases = Object.keys(ks.folders);
     if (!aliases.length) throw new Error('The kodespace has no folders. Add a folder first.');
     const focus = chat.focus && ks.folders[chat.focus] ? chat.focus : aliases[0];
-    const agentName = ks.agents[chat.agent] ? chat.agent : 'assistant';
+    const agentName = chatAgentName(ks, chat.agent);
+    const { model, effort } = chatModel(ks, chat);
+    // A model the runtime does not offer would fail at start; say so instead (as features do).
+    const known = await this.d.knownModels?.().catch(() => undefined);
+    if (model && known?.length && !known.includes(model)) {
+      throw new Error(
+        chat.model
+          ? `This chat's model "${model}" is not offered by the runtime (${known.join(', ')}). Choose another model in the chat header, or the agent's.`
+          : `The agent "${agentName}" uses the model "${model}", which the runtime does not offer (${known.join(', ')}). Edit the agent, or choose a model for this chat.`,
+      );
+    }
+    // A model or effort chosen since the last answer: if the continued session then fails, the
+    // choice is the likely cause, not an expired session, so the session is kept.
+    const last = [...chat.runs].reverse().find((r) => r.status === 'completed');
+    const choiceChanged = !!last && (last.model !== model || last.effort !== effort);
     const setups: Record<string, FolderSetup | undefined> = {};
     for (const a of aliases) setups[a] = await this.d.store.readSetup(a);
 
@@ -236,7 +293,14 @@ export class ChatService {
       const prompt = chat.sessionId ? `${accessChanged ? `${chatAccessNote(chat.access)}\n\n` : ''}${text}` : await firstPrompt();
       const resumed = !!chat.sessionId;
       let result = await this.turn(chat, state, { ks, setups, focus, agentName, prompt, resumeSessionId: chat.sessionId });
-      if (resumed && result.status === 'failed' && !result.finalMessage && !state.cancelled) {
+      const failedAtStart = resumed && result.status === 'failed' && !result.finalMessage && !state.cancelled;
+      if (failedAtStart && choiceChanged) {
+        this.entry(
+          id,
+          'error',
+          `Claude could not answer with ${model} at ${effort} effort: ${this.d.redactor.redact(result.error ?? 'unknown error')}. The conversation is kept: choose another model or effort (or the agent's) and send again.`,
+        );
+      } else if (failedAtStart) {
         // The session is gone (for example after a long break): start a new one from the transcript.
         this.entry(id, 'status', 'The earlier session could not be continued; starting a new one with the conversation so far.');
         chat = await this.must(id);
@@ -258,6 +322,9 @@ export class ChatService {
     o: { ks: Kodespace; setups: Record<string, FolderSetup | undefined>; focus: string; agentName: string; prompt: string; resumeSessionId?: string },
   ): Promise<AgentRunResult> {
     const agent = o.ks.agents[o.agentName];
+    // The chat's own choice overrides its agent's for this chat only.
+    const model = chat.model ?? agent.model;
+    const effort = chat.effort ?? agent.effort;
     const folder = o.ks.folders[o.focus];
     const priorSessionCost = sessionCostSoFar(chat.runs, o.resumeSessionId);
     const timeoutMinutes = agent.timeout_minutes ?? this.d.settings().taskTimeoutMinutes;
@@ -270,14 +337,14 @@ export class ChatService {
       mode: 'chat',
       chatAccess: { ...chat.access },
       allowedCommands: chat.access.commands ? Object.values(o.setups[o.focus]?.commands ?? {}).map((c) => c.run) : [],
-      agent: { name: o.agentName, model: agent.model, effort: agent.effort, instructions: agent.instructions },
+      agent: { name: o.agentName, model, effort, instructions: agent.instructions },
       maxBudgetUsd: Math.min(agent.budget_usd ?? Number.POSITIVE_INFINITY, chat.budgetUsd - chat.costUsd) + priorSessionCost,
       timeoutMinutes,
       resumeSessionId: o.resumeSessionId,
       role: chatRole(chat.access),
     };
-    const label = `chat · ${o.focus} · ${o.agentName} (${agent.model}, ${agent.effort})`;
-    const record: TaskRun = { kind: 'chat', agent: o.agentName, folder: o.focus, model: agent.model, effort: agent.effort, status: 'running', costUsd: 0, startedAt: nowIso(), sessionId: o.resumeSessionId };
+    const label = `chat · ${o.focus} · ${o.agentName} (${model}, ${effort})`;
+    const record: TaskRun = { kind: 'chat', agent: o.agentName, folder: o.focus, model, effort, status: 'running', costUsd: 0, startedAt: nowIso(), sessionId: o.resumeSessionId };
     chat.runs.push(record);
     chat.toldAccess = { ...chat.access };
     await this.save(chat);
@@ -456,6 +523,17 @@ export class ChatService {
 export function titleFrom(message: string): string {
   const line = message.trim().split('\n')[0].replace(/\s+/g, ' ');
   return line.length > 60 ? `${line.slice(0, 57)}…` : line || DEFAULT_TITLE;
+}
+
+/** A chat's model choice: trimmed; '' means the agent's. */
+function checkModel(model: string): string {
+  const m = model.trim();
+  if (m.length > 100) throw new Error('The model name is too long (at most 100 characters).');
+  return m;
+}
+
+function checkEffort(effort: string): asserts effort is Effort {
+  if (!EFFORTS.includes(effort as Effort)) throw new Error(`Effort must be one of ${EFFORTS.join(', ')}.`);
 }
 
 function sameAccess(a: ChatAccess | undefined, b: ChatAccess): boolean {

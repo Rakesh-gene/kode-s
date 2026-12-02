@@ -140,6 +140,49 @@ describe('Chats: ask Claude about the folders, outside the feature workflow', ()
     chat.dispose();
   });
 
+  it('the Model and Reasoning pickers choose the model and effort for this chat only', async () => {
+    const agent = new ScriptedAgent([answer('Answered with Sonnet.')]);
+    api.setAdapter(agent);
+    const assistant = JSON.parse(JSON.stringify(api.kodespace.current!.agents.assistant));
+    await vscode.commands.executeCommand('kodeS.newChat');
+    const chat = api.panels.draftChat()!;
+    await chat.receive({ type: 'ready' });
+    // The page does not wait for the model list: it arrives in a later state (at once when cached).
+    await waitFor(() => Array.isArray(messages(api).reverse().find((m) => m.type === 'state' && m.draft)?.models), 10000, 'model list');
+    const draft = messages(api).reverse().find((m) => m.type === 'state' && m.draft)!;
+    assert.deepStrictEqual(draft.models.map((m: { id: string }) => m.id), ['claude-opus-5-5', 'claude-sonnet-5-5'], 'the models come from the runtime');
+    assert.deepStrictEqual(draft.efforts, ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.strictEqual(draft.efforts.length, 5);
+    assert.strictEqual(draft.chat.model, null, "the agent's model by default");
+    assert.strictEqual(draft.chat.effort, null, "the agent's effort by default");
+    assert.strictEqual(draft.chat.agentModel, assistant.model);
+    assert.strictEqual(draft.chat.agentEffort, assistant.effort);
+    compilePageScript(chat.html);
+    assert.match(chat.html, /<select id="model"><\/select>/);
+    assert.match(chat.html, /<select id="effort"><\/select>/);
+
+    await chat.receive({ type: 'settings', model: 'claude-sonnet-5-5', effort: 'high' });
+    await chat.receive({ type: 'send', text: 'Which model are you?' });
+    const id = chat.id!;
+    await answered(api, id, 1);
+    assert.strictEqual(agent.runs[0].agent.model, 'claude-sonnet-5-5');
+    assert.strictEqual(agent.runs[0].agent.effort, 'high');
+    const saved = (await api.chats.get(id)) as unknown as { model?: string; effort?: string };
+    assert.deepStrictEqual({ model: saved.model, effort: saved.effort }, { model: 'claude-sonnet-5-5', effort: 'high' });
+    assert.deepStrictEqual(api.kodespace.current!.agents.assistant, assistant, "the agent's profile is unchanged");
+
+    // An effort the page can not offer is ignored.
+    await chat.receive({ type: 'settings', effort: 'extreme' });
+    assert.strictEqual(((await api.chats.get(id)) as unknown as { effort?: string }).effort, 'high');
+    await waitFor(() => chatState(api, id)?.chat.effort === 'high' && chatState(api, id)?.chat.model === 'claude-sonnet-5-5', 10000, 'chat state');
+
+    // Editing the agent updates the open chat's "Agent's (…)" choice at once.
+    await vscode.commands.executeCommand('kodeS.editAgent', 'assistant', { name: 'assistant', profile: { ...assistant, effort: 'low' } });
+    await waitFor(() => chatState(api, id)?.chat.agentEffort === 'low', 10000, 'agent effort in the open chat');
+    await vscode.commands.executeCommand('kodeS.editAgent', 'assistant', { name: 'assistant', profile: assistant });
+    chat.dispose();
+  });
+
   it('Turn into feature opens New Feature with the chat as its description', async () => {
     await vscode.commands.executeCommand('kodeS.openChat', chatId);
     const chat = api.panels.chat(chatId)!;

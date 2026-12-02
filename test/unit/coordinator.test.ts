@@ -10,6 +10,7 @@ import { ProofChecker } from '../../src/core/proofChecker';
 import { Redactor } from '../../src/core/redact';
 import { Store } from '../../src/core/store';
 import type { Feature, FolderSetup, Spec, TaskRun } from '../../src/core/types';
+import { withTimeout } from '../../src/core/util';
 import { CHANGE, crit, ScriptedAdapter, tempDir, waitFor, write, type Script } from './helpers';
 
 const node = process.execPath;
@@ -823,5 +824,47 @@ describe('the number of automatic repairs is a setting', () => {
     expect(repairLimit(0)).toBe(0);
     expect(repairLimit(5)).toBe(5);
     expect(repairLimit(50)).toBe(10);
+  });
+});
+
+describe('looking up the runtime models', () => {
+  const coordinatorWith = (listModels: () => Promise<{ id: string; name: string }[]>) =>
+    new Coordinator({
+      store: new Store(path.join(process.cwd(), 'unused')),
+      adapter: { start: () => { throw new Error('not used'); }, listModels },
+      runner: new CommandRunner(),
+      proof: new ProofChecker(new CommandRunner()),
+      redactor: new Redactor({}),
+      settings: () => ({ featureBudgetUsd: 10, taskTimeoutMinutes: 60 }),
+    });
+
+  it('callers at the same time share one lookup, and the answer is cached', async () => {
+    let calls = 0;
+    const co = coordinatorWith(async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 30));
+      return [{ id: 'claude-opus-5-5', name: 'Opus' }];
+    });
+    const [a, b] = await Promise.all([co.knownModelIds(), co.knownModelIds()]);
+    expect(a).toEqual(['claude-opus-5-5']);
+    expect(b).toEqual(['claude-opus-5-5']);
+    expect(await co.knownModelIds()).toEqual(['claude-opus-5-5']);
+    expect(calls).toBe(1);
+  });
+
+  it('a failed lookup is remembered too, so it does not start the runtime again at once', async () => {
+    let calls = 0;
+    const co = coordinatorWith(async () => {
+      calls++;
+      throw new Error('no credentials');
+    });
+    expect(await co.knownModelIds()).toBeUndefined();
+    expect(await co.knownModelIds()).toBeUndefined();
+    expect(calls).toBe(1);
+  });
+
+  it('withTimeout gives up after the time limit', async () => {
+    await expect(withTimeout(new Promise(() => undefined), 20, 'Listing the models')).rejects.toThrow('Listing the models took longer than 0 s.');
+    await expect(withTimeout(Promise.resolve(5), 1000)).resolves.toBe(5);
   });
 });
