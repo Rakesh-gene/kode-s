@@ -1,7 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { ensureRuntime, installedRuntime, type RuntimeManifest } from './core/runtime';
+import { ensureRuntime, installedRuntime, installRuntimeFromFile, platformKey, runtimePackageFor, type EnsureRuntimeOptions, type RuntimeManifest } from './core/runtime';
+import { chooseProxy, describeChoice, proxyEnv, proxyPassword, readSystemProxy, type NetworkSetup, type SystemProxy } from './core/network';
 import type { AgentAdapter } from './core/agent';
 import { ClaudeAdapter } from './core/claudeAdapter';
 import { CommandRunner } from './core/commandRunner';
@@ -42,6 +43,10 @@ export interface KodeSApi {
   decorations: GitDecorations;
   statusText(): { main: string; bell: string | undefined };
   setAdapter(adapter: AgentAdapter): void;
+  /** The proxy the Claude runtime gets, as Check Setup and runs see it. */
+  network(): Promise<NetworkSetup>;
+  /** The runtime download with the extension's own network modules and the kodeS.runtimeRegistry setting. */
+  downloadRuntime(o: Pick<EnsureRuntimeOptions, 'manifest' | 'storageDir' | 'key'>): Promise<string>;
   /** Open webview panels: their real HTML and the same validated message handler the page uses. */
   panels: {
     draftFeature(): PanelHandle | undefined;
@@ -85,21 +90,50 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   await credentials.load();
 
   const config = () => vscode.workspace.getConfiguration('kodeS');
+
+  // The proxy the Claude runtime process goes through (src/core/network.ts): kodeS.proxy, then
+  // VS Code's http.proxy, then the environment, then the system's fixed proxy. The system's
+  // settings are read at most once a minute, and again by Check Setup.
+  let systemProxy: { at: number; value: Promise<SystemProxy | undefined> } | undefined;
+  let lastNetwork = '';
+  const network = async (fresh = false): Promise<NetworkSetup> => {
+    if (fresh || !systemProxy || Date.now() - systemProxy.at > 60_000) systemProxy = { at: Date.now(), value: readSystemProxy() };
+    const httpConfig = vscode.workspace.getConfiguration('http');
+    const choice = chooseProxy({
+      kodeSProxy: config().get<string>('proxy'),
+      httpProxy: httpConfig.get<string>('proxy'),
+      httpNoProxy: httpConfig.get<string[]>('noProxy'),
+      env: process.env,
+      system: await systemProxy.value,
+    });
+    redactor.addSecret(proxyPassword(choice.url));
+    const described = describeChoice(choice);
+    if (described !== lastNetwork) {
+      lastNetwork = described;
+      log.line(`Claude runtime network: ${described}`);
+    }
+    return { env: proxyEnv(choice), choice };
+  };
+
   const claudeAdapter = new ClaudeAdapter({
     // The agent is denied every kodespace's storage, not only the open one.
     storageDir: kodespacesDir,
     credentialEnv: () => credentials.env(),
     claudeExecutable: () => config().get<string>('claudeExecutable') || runtime(),
     log: (l) => log.line(l),
+    network: () => network(),
   });
 
   // The Claude runtime: next to the extension in a development build, otherwise downloaded once
   // (pinned version and hash, see src/core/runtime.ts) into global storage, shared by all windows.
   let manifest: RuntimeManifest | undefined;
+  const loadManifest = async (): Promise<RuntimeManifest> =>
+    (manifest ??= JSON.parse(await fs.promises.readFile(path.join(context.extensionPath, 'dist', 'runtime.json'), 'utf8')) as RuntimeManifest);
   let downloading: Promise<string> | undefined;
   const runtime = async (): Promise<string> => {
-    manifest ??= JSON.parse(await fs.promises.readFile(path.join(context.extensionPath, 'dist', 'runtime.json'), 'utf8')) as RuntimeManifest;
-    const opts = { manifest, storageDir: context.globalStorageUri.fsPath, extensionDir: context.extensionPath };
+    const m = await loadManifest();
+    const registry = config().get<string>('runtimeRegistry')?.trim() || undefined;
+    const opts = { manifest: m, storageDir: context.globalStorageUri.fsPath, extensionDir: context.extensionPath, registry };
     const ready = await installedRuntime(opts);
     if (ready) return ready;
     downloading ??= Promise.resolve(
@@ -131,7 +165,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       .catch((err: Error) => {
         downloading = undefined;
         const why = err.name === 'AbortError' ? 'the download was cancelled.' : /[.!?]$/.test(err.message) ? err.message : `${err.message}.`;
-        throw new Error(`Kode-S could not download the Claude runtime: ${why} It is fetched once from registry.npmjs.org (VS Code's proxy settings apply), or set kodeS.claudeExecutable to an installed claude.`);
+        const pkg = runtimePackageFor(m);
+        const from = registry ? 'your registry mirror (kodeS.runtimeRegistry)' : 'registry.npmjs.org';
+        const pack = pkg ? ` run "npm pack ${pkg.name}@${pkg.version}" (it uses your npm settings) and then "Kode-S: Install Claude Runtime from File…",` : '';
+        throw new Error(
+          `Kode-S could not download the Claude runtime: ${why} It is fetched once from ${from}, through VS Code's proxy settings. If your network blocks it: set kodeS.runtimeRegistry to your company's npm registry,${pack} or set kodeS.claudeExecutable to an installed claude.`,
+        );
       });
     return downloading;
   };
@@ -599,11 +638,40 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     return true;
   });
   reg('kodeS.checkSetup', async () => {
+    await network(true);
     const r = await claudeAdapter.checkSetup(kodespace.defaults().model);
     log.line(`Check Setup: ${r.kind} — ${r.message}`);
     if (r.ok) void ui.info(r.message);
-    else void ui.error(r.message, ...(r.kind === 'no-credentials' || r.kind === 'invalid-key' ? ['Connect to Claude'] : [])).then((c) => c && vscode.commands.executeCommand('kodeS.connect'));
+    else {
+      // Each failure offers the place to fix it.
+      const actions: Record<string, () => Thenable<unknown>> =
+        r.kind === 'no-credentials' || r.kind === 'invalid-key'
+          ? { 'Connect to Claude': () => vscode.commands.executeCommand('kodeS.connect') }
+          : r.kind === 'network'
+            ? { 'Proxy Setting': () => vscode.commands.executeCommand('workbench.action.openSettings', 'kodeS.proxy'), 'Show Log': async () => log.show() }
+            : r.kind === 'runtime-missing'
+              ? { 'Install Runtime from File…': () => vscode.commands.executeCommand('kodeS.installRuntimeFromFile'), 'Registry Mirror Setting': () => vscode.commands.executeCommand('workbench.action.openSettings', 'kodeS.runtimeRegistry') }
+              : {};
+      void ui.error(r.message, ...Object.keys(actions)).then((c) => c && actions[c]?.());
+    }
     return r;
+  });
+  // For networks that block the runtime download: the user fetches the pinned package with their
+  // own npm setup (`npm pack`), and Kode-S installs it after checking it is exactly that package.
+  reg('kodeS.installRuntimeFromFile', async (file?: unknown) => {
+    const m = await loadManifest();
+    const pkg = runtimePackageFor(m);
+    if (!pkg) throw new Error(`Kode-S has no Claude runtime for ${platformKey()}. Set kodeS.claudeExecutable to an installed claude.`);
+    let target = typeof file === 'string' ? file : undefined;
+    if (!target) {
+      const picked = await ui.openFile(`Select the file from "npm pack ${pkg.name}@${pkg.version}"`, { 'npm package': ['tgz'] });
+      target = picked?.[0]?.fsPath;
+    }
+    if (!target) return undefined;
+    const bin = await installRuntimeFromFile({ manifest: m, storageDir: context.globalStorageUri.fsPath }, target);
+    log.line(`Claude runtime installed from ${target}: ${bin}`);
+    void ui.info(`The Claude runtime ${pkg.version} is installed.`, 'Check Setup').then((c) => c && vscode.commands.executeCommand('kodeS.checkSetup'));
+    return bin;
   });
 
   reg('kodeS.createKodespace', (preset?: unknown) => kodespace.create(preset as { name: string; folders: string[] } | undefined));
@@ -845,6 +913,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     decorations,
     statusText: () => ({ main: main.text, bell: coordinator.pendingRequests().length ? bell.text : undefined }),
     setAdapter: (a) => coordinator.setAdapter(a),
+    network: () => network(true),
+    downloadRuntime: (o) => ensureRuntime({ ...o, registry: config().get<string>('runtimeRegistry')?.trim() || undefined }),
     panels: {
       draftFeature: () => featureHandle(FeaturePanel.draft()),
       feature: (id) => featureHandle(FeaturePanel.get(id)),

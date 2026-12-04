@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, promises as fs, type WriteStream } from 'node:fs';
 import { once } from 'node:events';
+// In the extension host these are VS Code's proxy-aware modules (http.proxy, the system proxy
+// and PAC scripts, proxy sign-in, the system certificate store), so the download works behind
+// the proxies VS Code itself works behind. The Claude runtime process gets none of that; see network.ts.
 import * as http from 'node:http';
 import * as https from 'node:https';
 import * as path from 'node:path';
@@ -53,8 +56,26 @@ export interface EnsureRuntimeOptions {
   key?: string;
   /** The extension's folder. A development build keeps the platform package in its node_modules. */
   extensionDir?: string;
+  /**
+   * An npm registry mirror (Artifactory, Nexus, Verdaccio…) to download from instead of
+   * registry.npmjs.org. The package is still checked against the pinned hash, so a mirror can
+   * be plain http.
+   */
+  registry?: string;
   onProgress?: (received: number, total: number | undefined) => void;
   signal?: AbortSignal;
+}
+
+/** The package's address on a mirror: the same `/@scope/name/-/name-version.tgz` path under its URL. */
+export function runtimeUrl(pkg: RuntimePackage, registry?: string): string {
+  const base = registry?.trim().replace(/\/+$/, '');
+  if (!base) return pkg.url;
+  return `${base}${new URL(pkg.url).pathname}`;
+}
+
+/** The package this platform needs, so the user can fetch it with their own npm setup. */
+export function runtimePackageFor(manifest: RuntimeManifest, key: string = platformKey()): RuntimePackage | undefined {
+  return manifest[key];
 }
 
 interface Located {
@@ -115,7 +136,7 @@ async function download(o: EnsureRuntimeOptions, l: Located): Promise<string> {
   await fs.mkdir(l.dir, { recursive: true });
   const tgz = path.join(root, `.download-${randomUUID()}.tgz`);
   try {
-    const res = await get(l.pkg.url, o.signal);
+    const res = await get(runtimeUrl(l.pkg, o.registry), o.signal, 0, !!o.registry?.trim());
     const total = Number(res.headers['content-length']) || undefined;
     const hash = createHash('sha512');
     let received = 0;
@@ -128,29 +149,55 @@ async function download(o: EnsureRuntimeOptions, l: Located): Promise<string> {
       },
     });
     await pipeline(res, tap, createWriteStream(tgz), { signal: o.signal });
-    const expected = l.pkg.integrity.split(/\s+/).find((s) => s.startsWith('sha512-'));
-    if (!expected || `sha512-${hash.digest('base64')}` !== expected) {
+    if (!matchesPin(l.pkg, hash.digest('base64'))) {
       throw new Error(`The downloaded runtime ${l.pkg.name}@${l.pkg.version} does not match the hash Kode-S was built with, so it was discarded.`);
     }
-    const part = `${l.bin}.${randomUUID()}.part`;
-    try {
-      await extractFile(tgz, path.basename(l.bin), part);
-      if (process.platform !== 'win32') await fs.chmod(part, 0o755);
-      try {
-        await fs.rename(part, l.bin);
-      } catch (err) {
-        // Another window finished first (and Windows can't replace a running binary).
-        if (!(await exists(l.bin))) throw err;
-      }
-    } finally {
-      await fs.rm(part, { force: true });
-    }
-    await fs.writeFile(l.marker, JSON.stringify({ name: l.pkg.name, version: l.pkg.version, integrity: l.pkg.integrity, installedAt: new Date().toISOString() }));
-    await removeOtherVersions(root, l.dir);
-    return l.bin;
+    return await install(l, tgz);
   } finally {
     await fs.rm(tgz, { force: true });
   }
+}
+
+function matchesPin(pkg: RuntimePackage, sha512Base64: string): boolean {
+  const expected = pkg.integrity.split(/\s+/).find((s) => s.startsWith('sha512-'));
+  return !!expected && `sha512-${sha512Base64}` === expected;
+}
+
+/**
+ * Installs the runtime from a package file the user fetched themselves (for example with
+ * `npm pack`, through their company's registry). The file must be exactly the pinned package.
+ */
+export async function installRuntimeFromFile(o: EnsureRuntimeOptions, file: string): Promise<string> {
+  const l = locate(o);
+  const hash = createHash('sha512');
+  await pipeline(createReadStream(file), hash);
+  if (!matchesPin(l.pkg, hash.digest('base64'))) {
+    throw new Error(`${path.basename(file)} is not ${l.pkg.name}@${l.pkg.version}, the runtime this version of Kode-S needs, so it was not installed.`);
+  }
+  await fs.mkdir(l.dir, { recursive: true });
+  return install(l, file);
+}
+
+/** Extracts the binary from a verified package into place and records it. */
+async function install(l: Located, tgz: string): Promise<string> {
+  const root = path.dirname(l.dir);
+  await fs.mkdir(l.dir, { recursive: true });
+  const part = `${l.bin}.${randomUUID()}.part`;
+  try {
+    await extractFile(tgz, path.basename(l.bin), part);
+    if (process.platform !== 'win32') await fs.chmod(part, 0o755);
+    try {
+      await fs.rename(part, l.bin);
+    } catch (err) {
+      // Another window finished first (and Windows can't replace a running binary).
+      if (!(await exists(l.bin))) throw err;
+    }
+  } finally {
+    await fs.rm(part, { force: true });
+  }
+  await fs.writeFile(l.marker, JSON.stringify({ name: l.pkg.name, version: l.pkg.version, integrity: l.pkg.integrity, installedAt: new Date().toISOString() }));
+  await removeOtherVersions(root, l.dir);
+  return l.bin;
 }
 
 async function removeOtherVersions(root: string, keep: string): Promise<void> {
@@ -161,22 +208,26 @@ async function removeOtherVersions(root: string, keep: string): Promise<void> {
   }
 }
 
-/** GET with redirects. Only https, except for a local test server. */
-function get(url: string, signal?: AbortSignal, redirects = 0): Promise<http.IncomingMessage> {
+/**
+ * GET with redirects. Only https, except for a local test server or a mirror the user set
+ * (whatever arrives is checked against the pinned hash).
+ */
+function get(url: string, signal?: AbortSignal, redirects = 0, allowHttp = false): Promise<http.IncomingMessage> {
   const u = new URL(url);
   const local = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
-  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) return Promise.reject(new Error(`Refusing to download the runtime over ${u.protocol}`));
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && (local || allowHttp))) return Promise.reject(new Error(`Refusing to download the runtime over ${u.protocol}`));
   return new Promise((resolve, reject) => {
     const req = (u.protocol === 'https:' ? https : http).get(u, { signal }, (res) => {
       const status = res.statusCode ?? 0;
       if (status >= 300 && status < 400 && res.headers.location) {
         res.resume();
         if (redirects >= 5) return reject(new Error('Too many redirects while downloading the runtime.'));
-        return resolve(get(new URL(res.headers.location, u).toString(), signal, redirects + 1));
+        return resolve(get(new URL(res.headers.location, u).toString(), signal, redirects + 1, allowHttp));
       }
       if (status !== 200) {
         res.resume();
-        return reject(new Error(`Downloading the runtime failed: HTTP ${status}.`));
+        const why = status === 407 ? ' (the proxy asks for a sign-in)' : status === 401 || status === 403 ? ' (the registry refused it)' : status === 404 ? ' (the registry does not have this package)' : '';
+        return reject(new Error(`Downloading the runtime failed: HTTP ${status}${why}.`));
       }
       resolve(res);
     });

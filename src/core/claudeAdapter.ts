@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import type { CanUseTool, HookCallback, Options, PermissionResult, Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentAdapter, AgentEvent, AgentRequest, AgentRun, AgentRunResult, AgentRunSpec, Decision, Question } from './agent';
 import { childEnv, expectedKeySource } from './credentials';
+import { networkAdvice, networkProblem, describeChoice, type NetworkSetup, type ProxyChoice } from './network';
 import type { RunUsage } from './types';
 import { AsyncQueue, isInside } from './util';
 
@@ -29,6 +30,8 @@ export interface ClaudeAdapterConfig {
   queryFn?: QueryFn;
   log?: (line: string) => void;
   baseEnv?: NodeJS.ProcessEnv;
+  /** The proxy for the runtime process (see network.ts). Without it, the environment is passed on as it is. */
+  network?: () => Promise<NetworkSetup>;
 }
 
 /** Read-only runs: file reading, questions and skills. No edits and no shell. */
@@ -64,7 +67,7 @@ const OTHER_FOLDER_MESSAGE = (folder: string) =>
   `${folder} belongs to another task in this kodespace. Only edit files in your own task folder; describe needed changes there in your HANDOFF instead.`;
 
 /** Builds the SDK options for one run. Exported for adapter tests. */
-export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extras: { abortController: AbortController; canUseTool: CanUseTool; exe?: string }): Options {
+export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extras: { abortController: AbortController; canUseTool: CanUseTool; exe?: string; netEnv?: Record<string, string> }): Options {
   const cred = cfg.credentialEnv();
   if (!cred) throw new Error('No credentials are configured.');
   const storage = ruleRoot(cfg.storageDir);
@@ -80,7 +83,7 @@ export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extra
       preset: 'claude_code',
       append: [spec.role ?? '', spec.agent.instructions ?? ''].filter(Boolean).join('\n\n'),
     },
-    env: childEnv(cfg.baseEnv ?? process.env, cred),
+    env: childEnv(cfg.baseEnv ?? process.env, cred, extras.netEnv),
     includePartialMessages: true,
     abortController: extras.abortController,
     canUseTool: extras.canUseTool,
@@ -203,8 +206,12 @@ export class ClaudeAdapter implements AgentAdapter {
       let finalMessage = '';
       let lastText = '';
       let error: string | undefined;
+      let net: NetworkSetup | undefined;
+      // A failure caused by the network says which proxy was used and what to change.
+      const explain = (err: string, detail = '') => withNetworkAdvice(err, detail, net?.choice);
       try {
-        const options = buildOptions(spec, this.cfg, { abortController, canUseTool, exe: await this.cfg.claudeExecutable?.() });
+        net = await this.networkSetup();
+        const options = buildOptions(spec, this.cfg, { abortController, canUseTool, exe: await this.cfg.claudeExecutable?.(), netEnv: net.env });
         const query = await this.queryFn();
         const q = query({ prompt: spec.prompt, options });
         for await (const msg of q as AsyncIterable<SDKMessage>) {
@@ -276,7 +283,7 @@ export class ClaudeAdapter implements AgentAdapter {
                 if (r.is_error) {
                   events.close();
                   requests.close();
-                  return { status: 'failed', finalMessage, costUsd, error: error ?? finalMessage };
+                  return { status: 'failed', finalMessage, costUsd, error: explain(error ?? finalMessage, finalMessage) };
                 }
                 events.close();
                 requests.close();
@@ -285,17 +292,17 @@ export class ClaudeAdapter implements AgentAdapter {
               events.close();
               requests.close();
               if (r.subtype === 'error_max_budget_usd') return { status: 'budget', finalMessage: lastText, costUsd, error: 'The run reached its cost limit.' };
-              return { status: 'failed', finalMessage: lastText, costUsd, error: error ?? r.errors?.join('; ') ?? r.subtype };
+              return { status: 'failed', finalMessage: lastText, costUsd, error: explain(error ?? r.errors?.join('; ') ?? r.subtype, `${r.errors?.join('; ') ?? ''} ${lastText}`) };
             }
             default:
               break;
           }
         }
         if (cancelled || abortController.signal.aborted) return { status: 'cancelled', finalMessage: lastText, costUsd };
-        return { status: 'failed', finalMessage: lastText, costUsd, error: error ?? 'The agent stopped without a result.' };
+        return { status: 'failed', finalMessage: lastText, costUsd, error: explain(error ?? 'The agent stopped without a result.', lastText) };
       } catch (err) {
         if (cancelled || abortController.signal.aborted) return { status: 'cancelled', finalMessage: lastText, costUsd };
-        return { status: 'failed', finalMessage: lastText, costUsd, error: describeStartError(err) };
+        return { status: 'failed', finalMessage: lastText, costUsd, error: explain(describeStartError(err)) };
       } finally {
         rejectSession(new Error('The run ended before a session started.'));
         for (const [id, resolve] of pending) {
@@ -338,7 +345,8 @@ export class ClaudeAdapter implements AgentAdapter {
     const idle = (async function* () {
       await new Promise((r) => abortController.signal.addEventListener('abort', r, { once: true }));
     })() as AsyncIterable<never>;
-    const options: Options = { abortController, settingSources: [], env: childEnv(this.cfg.baseEnv ?? process.env, cred ?? {}) };
+    const net = await this.networkSetup();
+    const options: Options = { abortController, settingSources: [], env: childEnv(this.cfg.baseEnv ?? process.env, cred ?? {}, net.env) };
     const exe = await this.cfg.claudeExecutable?.();
     if (exe) options.pathToClaudeCodeExecutable = exe;
     const q = query({ prompt: idle, options });
@@ -361,8 +369,13 @@ export class ClaudeAdapter implements AgentAdapter {
     }
   }
 
+  /** The runtime's proxy variables, or none when no network setup is configured. */
+  private async networkSetup(): Promise<NetworkSetup> {
+    return (await this.cfg.network?.()) ?? { env: {}, choice: {} };
+  }
+
   /** Check Setup: starts the runtime and makes one minimal call. */
-  async checkSetup(model: string): Promise<{ ok: boolean; kind: 'ok' | 'no-credentials' | 'invalid-key' | 'runtime-missing' | 'model' | 'other'; message: string }> {
+  async checkSetup(model: string): Promise<CheckResult> {
     const cred = this.cfg.credentialEnv();
     if (!cred) return { ok: false, kind: 'no-credentials', message: 'No credentials are set. Run "Kode-S: Connect to Claude".' };
     let query: QueryFn;
@@ -371,6 +384,8 @@ export class ClaudeAdapter implements AgentAdapter {
     } catch (err) {
       return { ok: false, kind: 'runtime-missing', message: `The Claude agent runtime could not be loaded: ${(err as Error).message}` };
     }
+    const net = await this.networkSetup();
+    this.cfg.log?.(`Check Setup: the Claude runtime uses ${describeChoice(net.choice)}.`);
     const abortController = new AbortController();
     const options: Options = {
       abortController,
@@ -378,7 +393,8 @@ export class ClaudeAdapter implements AgentAdapter {
       tools: [],
       maxTurns: 1,
       model,
-      env: childEnv(this.cfg.baseEnv ?? process.env, cred),
+      // One retry, so a blocked network is reported in seconds instead of after minutes of retries.
+      env: { ...childEnv(this.cfg.baseEnv ?? process.env, cred, net.env), CLAUDE_CODE_MAX_RETRIES: '1' },
       permissionMode: 'default',
     };
     try {
@@ -387,8 +403,13 @@ export class ClaudeAdapter implements AgentAdapter {
     } catch (err) {
       return { ok: false, kind: 'runtime-missing', message: (err as Error).message };
     }
-    const timer = setTimeout(() => abortController.abort(), 120_000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abortController.abort();
+    }, 120_000);
     let assistantError: string | undefined;
+    let assistantText = '';
     try {
       for await (const msg of query({ prompt: 'Reply with the single word OK.', options }) as AsyncIterable<SDKMessage>) {
         const wrongSource = keySourceProblem(msg, cred);
@@ -396,25 +417,52 @@ export class ClaudeAdapter implements AgentAdapter {
           abortController.abort();
           return { ok: false, kind: 'other', message: wrongSource };
         }
-        if (msg.type === 'assistant' && (msg as { error?: string }).error) assistantError = (msg as { error?: string }).error;
+        if (msg.type === 'assistant') {
+          const am = msg as { error?: string; message?: { content?: { type: string; text?: string }[] } };
+          if (am.error) assistantError = am.error;
+          assistantText = (am.message?.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('') || assistantText;
+        }
         if (msg.type === 'result') {
           const r = msg as { subtype: string; is_error?: boolean; result?: string };
-          if (assistantError === 'authentication_failed') return { ok: false, kind: 'invalid-key', message: 'The API key was rejected. Check it in the Claude Console and run "Kode-S: Change Credentials".' };
+          if (assistantError === 'authentication_failed') return { ok: false, kind: 'invalid-key', message: 'The API key was rejected. Check it in the Claude Console and run "Kode-S: Update API Key".' };
           if (assistantError === 'model_not_found') return { ok: false, kind: 'model', message: `The model "${model}" is not available for these credentials.` };
           if (r.subtype === 'success' && !r.is_error) return { ok: true, kind: 'ok', message: 'Claude is reachable and the credentials work.' };
-          return { ok: false, kind: assistantError ? 'other' : 'other', message: `The check call failed: ${assistantError ?? r.result ?? r.subtype}` };
+          // The runtime's own words ("Unable to connect to API (ECONNREFUSED)") say more than its error code.
+          const detail = r.result || assistantText || assistantError || r.subtype;
+          return networkResult(detail, net.choice) ?? { ok: false, kind: 'other', message: `The check call failed: ${detail}` };
         }
       }
       return { ok: false, kind: 'other', message: 'The runtime ended without a result.' };
     } catch (err) {
       const msg = (err as Error).message ?? String(err);
+      if (timedOut) return { ok: false, kind: 'network', message: `Claude did not answer within 2 minutes. ${networkAdvice('connection', net.choice)}` };
       if (/ENOENT|not found|spawn|executable/i.test(msg)) return { ok: false, kind: 'runtime-missing', message: `The Claude agent runtime did not start: ${msg}. Run Check Setup again to download it, or set kodeS.claudeExecutable to an installed claude.` };
-      if (/401|authentication|invalid x-api-key|api key/i.test(msg)) return { ok: false, kind: 'invalid-key', message: 'The API key was rejected. Run "Kode-S: Change Credentials".' };
-      return { ok: false, kind: 'other', message: msg };
+      if (/401|authentication|invalid x-api-key|api key/i.test(msg)) return { ok: false, kind: 'invalid-key', message: 'The API key was rejected. Run "Kode-S: Update API Key".' };
+      return networkResult(msg, net.choice) ?? { ok: false, kind: 'other', message: msg };
     } finally {
       clearTimeout(timer);
     }
   }
+}
+
+export interface CheckResult {
+  ok: boolean;
+  kind: 'ok' | 'no-credentials' | 'invalid-key' | 'runtime-missing' | 'model' | 'network' | 'other';
+  message: string;
+}
+
+function networkResult(detail: string, choice: ProxyChoice): CheckResult | undefined {
+  const problem = networkProblem(detail);
+  if (!problem) return undefined;
+  return { ok: false, kind: 'network', message: `Claude could not be reached: ${detail.trim().replace(/[.\s]*$/, '.')} ${networkAdvice(problem, choice)}` };
+}
+
+/** Adds what to do when a run failed because of the network. */
+export function withNetworkAdvice(error: string, detail: string, choice: ProxyChoice | undefined): string {
+  const problem = networkProblem(`${error} ${detail}`);
+  if (!problem) return error;
+  const text = networkProblem(detail) ? detail.trim() : error;
+  return `${text.replace(/[.\s]*$/, '.')} ${networkAdvice(problem, choice ?? {})}`;
 }
 
 /** Kode-S only ever uses the credentials it passed; any other sign-in is refused (T4). */

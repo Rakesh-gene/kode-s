@@ -35,6 +35,7 @@ Built from user testing after the milestones above; details are in [progress.md]
 | 0.2.5 | Features without proof; **Ask Kode-S** chats (read-only, commands and edits with approval); repair fixes continue their session; configurable repair cycles |
 | 0.2.6 | Model and reasoning effort chosen per chat |
 | 0.2.7 | **Update API Key**: replace the saved key from Settings, the Folders menu or the Command Palette |
+| 0.2.8 | Corporate proxies: a proxy for the Claude runtime (`kodeS.proxy`, `http.proxy`, environment, system), network diagnosis in Check Setup and runs, runtime registry mirror and install from file |
 
 ## After version 1
 

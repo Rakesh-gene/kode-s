@@ -2,7 +2,7 @@
   "name": "kode-s",
   "displayName": "Kode-S",
   "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "publisher": "RakeshRajaiah",
   "author": {
     "name": "Rakesh-gene"
@@ -129,6 +129,11 @@
       {
         "command": "kodeS.checkSetup",
         "title": "Check Setup",
+        "category": "Kode-S"
+      },
+      {
+        "command": "kodeS.installRuntimeFromFile",
+        "title": "Install Claude Runtime from File...",
         "category": "Kode-S"
       },
       {
@@ -671,6 +676,20 @@
           "type": "string",
           "default": "",
           "description": "Path to an installed `claude` executable to use instead of the runtime Kode-S downloads on first use (for machines without internet access to registry.npmjs.org)."
+        },
+        "kodeS.proxy": {
+          "type": "string",
+          "default": "",
+          "order": 1,
+          "pattern": "^$|^(https?://)?([^\\s:@/]+(:[^\\s@/]*)?@)?[^\\s:/@]+(:\\d+)?/?$",
+          "patternErrorMessage": "A proxy address such as http://proxy.example.com:8080 (or http://user:password@proxy.example.com:8080).",
+          "markdownDescription": "The proxy the Claude runtime uses to reach Claude, for example `http://proxy.example.com:8080`. The runtime is a separate program: it can't use VS Code's proxy detection or a proxy auto-config (PAC) script. When this is empty, Kode-S uses `#http.proxy#`, then the `HTTPS_PROXY` environment variable, then the system's fixed proxy. A proxy that needs a password takes it in the address (`http://user:password@host:port`); it is stored in your settings file and kept out of the Kode-S log. Run **Kode-S: Check Setup** to test it."
+        },
+        "kodeS.runtimeRegistry": {
+          "type": "string",
+          "default": "",
+          "order": 2,
+          "markdownDescription": "An npm registry mirror to download the Claude runtime from instead of registry.npmjs.org, for networks that block it (for example `https://artifactory.example.com/artifactory/api/npm/npm-remote`). The download is checked against the hash Kode-S was built with, whatever the source. Or run `npm pack` yourself and use [Install Claude Runtime from File](command:kodeS.installRuntimeFromFile)."
         }
       }
     }

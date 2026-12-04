@@ -19,7 +19,7 @@ describe('M4: the bundled Claude runtime (live, no billable calls)', function ()
   it('Check Setup reports an invalid key distinctly', async function () {
     const api = await getApi();
     const r = await (api as unknown as { claudeAdapter: { checkSetup(m: string): Promise<{ kind: string; message: string }> } }).claudeAdapter.checkSetup('claude-haiku-5-5');
-    if (r.kind === 'other' && /ENOTFOUND|ECONNREFUSED|network|fetch failed/i.test(r.message)) this.skip(); // offline machine
+    if (r.kind === 'network' || (r.kind === 'other' && /ENOTFOUND|ECONNREFUSED|network|fetch failed/i.test(r.message))) this.skip(); // offline machine
     assert.strictEqual(r.kind, 'invalid-key', r.message);
     assert.ok(!r.message.includes('INTEGRATIONTESTKEY'));
   });

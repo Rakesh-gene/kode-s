@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import * as path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
-import { ensureRuntime, extractFile, installedRuntime, platformKey, type RuntimeManifest } from '../../src/core/runtime';
+import { ensureRuntime, extractFile, installedRuntime, installRuntimeFromFile, platformKey, runtimeUrl, type RuntimeManifest } from '../../src/core/runtime';
 // @ts-expect-error: a plain .mjs build helper, shared with esbuild.mjs.
 import { manifestFromLock } from '../../scripts/runtime-manifest.mjs';
 import { tempDir, write } from './helpers';
@@ -172,5 +172,53 @@ describe('Claude runtime: pinned, downloaded once, verified', () => {
     const none = path.join(dir, 'none.tgz');
     await fs.writeFile(none, tgz([tarEntry('package/README.md', Buffer.from('x'))]));
     await expect(extractFile(none, 'claude', path.join(dir, 'none.out'))).rejects.toThrow(/has no claude/);
+  });
+
+  it('downloads from a registry mirror: the same package path under its address, still checked against the pin', async () => {
+    const npmUrl = 'https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-9.9.9.tgz';
+    const pkg = { name: '@anthropic-ai/claude-agent-sdk-linux-x64', version: '9.9.9', url: npmUrl, integrity: 'sha512-x' };
+    expect(runtimeUrl(pkg)).toBe(npmUrl);
+    expect(runtimeUrl(pkg, ' https://artifactory.corp.example/artifactory/api/npm/npm-remote/ ')).toBe(
+      'https://artifactory.corp.example/artifactory/api/npm/npm-remote/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-9.9.9.tgz',
+    );
+
+    const bin = Buffer.from('mirrored runtime');
+    const body = runtimePackage('claude', bin);
+    const asked: string[] = [];
+    server = http.createServer((req, res) => {
+      asked.push(req.url ?? '');
+      res.writeHead(200, { 'content-length': body.length });
+      res.end(body);
+    });
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}/npm`;
+    const storageDir = await tempDir();
+    const p = await ensureRuntime({ manifest: { 'linux-x64': { ...pkg, integrity: sri(body) } }, storageDir, key: 'linux-x64', registry });
+    expect(asked).toEqual(['/npm/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-9.9.9.tgz']);
+    expect(await fs.readFile(p)).toEqual(bin);
+    // A mirror that serves something else is refused like any other source.
+    await expect(ensureRuntime({ manifest: { 'linux-x64': { ...pkg, version: '9.9.8', integrity: sri(Buffer.from('other')) } }, storageDir: await tempDir(), key: 'linux-x64', registry })).rejects.toThrow(/does not match the hash/);
+  });
+
+  it('installs from a package file only when it is exactly the pinned package', async () => {
+    const dir = await tempDir();
+    const bin = Buffer.from('packed runtime');
+    const body = runtimePackage('claude.exe', bin);
+    const file = path.join(dir, 'anthropic-ai-claude-agent-sdk-win32-x64-9.9.9.tgz');
+    await fs.writeFile(file, body);
+    const storageDir = await tempDir();
+    const manifest: RuntimeManifest = { 'win32-x64': { name: '@anthropic-ai/claude-agent-sdk-win32-x64', version: '9.9.9', url: 'https://registry.invalid/x.tgz', integrity: sri(body) } };
+    const p = await installRuntimeFromFile({ manifest, storageDir, key: 'win32-x64' }, file);
+    expect(p).toBe(path.join(storageDir, 'runtime', '9.9.9-win32-x64', 'claude.exe'));
+    expect(await fs.readFile(p)).toEqual(bin);
+    // Installed like a download: found again without the network, and the file is left where it was.
+    expect(await installedRuntime({ manifest, storageDir, key: 'win32-x64' })).toBe(p);
+    expect(await fs.readFile(file)).toEqual(body);
+
+    const wrong = path.join(dir, 'other.tgz');
+    await fs.writeFile(wrong, runtimePackage('claude.exe', Buffer.from('another version')));
+    const other = await tempDir();
+    await expect(installRuntimeFromFile({ manifest, storageDir: other, key: 'win32-x64' }, wrong)).rejects.toThrow(/other\.tgz is not @anthropic-ai\/claude-agent-sdk-win32-x64@9\.9\.9/);
+    expect(await installedRuntime({ manifest, storageDir: other, key: 'win32-x64' })).toBeUndefined();
   });
 });

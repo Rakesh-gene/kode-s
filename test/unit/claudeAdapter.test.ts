@@ -346,4 +346,54 @@ describe('ClaudeAdapter runs (recorded streams)', () => {
     }) as unknown as QueryFn;
     expect((await new ClaudeAdapter({ ...cfg, queryFn: missing }).checkSetup('m')).kind).toBe('runtime-missing');
   });
+
+  const proxied = { env: { HTTPS_PROXY: 'http://proxy.corp.example:8080', HTTP_PROXY: 'http://proxy.corp.example:8080' }, choice: { url: 'http://proxy.corp.example:8080', origin: 'kodeS.proxy' as const } };
+
+  it('every runtime start gets the proxy: runs, model lists and Check Setup', async () => {
+    const { fn, seen } = recorded(async function* () {
+      yield result(0.01);
+    });
+    const a = new ClaudeAdapter({ ...cfg, baseEnv: { PATH: '/bin', https_proxy: 'http://inherited:1' }, queryFn: fn, network: async () => proxied });
+    await a.start(runSpec('write')).result;
+    await a.listModels();
+    await a.checkSetup('m');
+    expect(seen).toHaveLength(3);
+    for (const o of seen) {
+      expect(o.env!.HTTPS_PROXY).toBe('http://proxy.corp.example:8080');
+      expect(o.env!.https_proxy).toBeUndefined();
+    }
+    // Check Setup retries once, so a blocked network is reported in seconds.
+    expect(seen[2].env!.CLAUDE_CODE_MAX_RETRIES).toBe('1');
+    expect(seen[0].env!.CLAUDE_CODE_MAX_RETRIES).toBeUndefined();
+  });
+
+  it("Check Setup reports a network failure with the runtime's words, the proxy it used and what to change", async () => {
+    const { fn } = recorded(async function* () {
+      yield { type: 'assistant', error: 'unknown', message: { content: [{ type: 'text', text: 'API Error: Connection error.' }] } };
+      yield { type: 'result', subtype: 'success', is_error: true, result: 'Unable to connect to API (ECONNREFUSED)', total_cost_usd: 0 };
+    });
+    const r = await new ClaudeAdapter({ ...cfg, queryFn: fn, network: async () => proxied }).checkSetup('m');
+    expect(r.kind).toBe('network');
+    expect(r.message).toBe(
+      'Claude could not be reached: Unable to connect to API (ECONNREFUSED). The Claude runtime used proxy http://proxy.corp.example:8080 (from kodeS.proxy). Check that this proxy is right and allows api.anthropic.com, or set kodeS.proxy to the proxy to use.',
+    );
+    const direct = await new ClaudeAdapter({ ...cfg, queryFn: fn }).checkSetup('m');
+    expect(direct.message).toMatch(/No proxy is set for the Claude runtime/);
+    const tls = recorded(async function* () {
+      yield { type: 'result', subtype: 'success', is_error: true, result: 'Unable to connect to API: SSL certificate verification failed (UNABLE_TO_GET_ISSUER_CERT_LOCALLY)', total_cost_usd: 0 };
+    });
+    const t = await new ClaudeAdapter({ ...cfg, queryFn: tls.fn }).checkSetup('m');
+    expect(t.kind).toBe('network');
+    expect(t.message).toMatch(/certificate store.*NODE_EXTRA_CA_CERTS/);
+  });
+
+  it('a run that fails on the network says so, with the proxy advice', async () => {
+    const { fn } = recorded(async function* () {
+      yield { type: 'assistant', error: 'unknown', message: { content: [{ type: 'text', text: 'API Error: Connection error.' }] } };
+      yield { type: 'result', subtype: 'success', is_error: true, result: 'API Error: Connection error.', total_cost_usd: 0 };
+    });
+    const r = await new ClaudeAdapter({ ...cfg, queryFn: fn, network: async () => proxied }).start(runSpec('write')).result;
+    expect(r.status).toBe('failed');
+    expect(r.error).toMatch(/^API Error: Connection error\. The Claude runtime used proxy http:\/\/proxy\.corp\.example:8080 \(from kodeS\.proxy\)/);
+  });
 });

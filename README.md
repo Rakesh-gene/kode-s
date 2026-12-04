@@ -32,7 +32,7 @@ For questions about your code and small changes, **Ask Kode-S** opens a chat ins
 
 - VS Code 1.140 or later, in a trusted workspace.
 - An **Anthropic API key** from the [Claude Console](https://platform.claude.com/). Usage is billed to your own account. Amazon Bedrock, Google Vertex AI and Microsoft Foundry can be chosen instead; they are in preview and not yet verified.
-- Internet access to `registry.npmjs.org` **once**: the first time Kode-S needs Claude, it downloads Anthropic's Claude runtime (about 150 MB) and checks it against the hash Kode-S was built with. On a machine without that access, set `kodeS.claudeExecutable` to an installed `claude`. You don't need to install the `claude` CLI otherwise.
+- Internet access to `registry.npmjs.org` **once**: the first time Kode-S needs Claude, it downloads Anthropic's Claude runtime (about 150 MB) and checks it against the hash Kode-S was built with. Behind a firewall that blocks it, see [Behind a corporate proxy or firewall](#behind-a-corporate-proxy-or-firewall). You don't need to install the `claude` CLI otherwise.
 - For proof, in each folder, a test command that writes a report: Vitest/Jest JSON, Playwright JSON, JUnit XML, TRX, Mocha, RSpec or Dart JSON. Folder setup suggests one from your project files (npm, .NET, Python, Java, Go, Rust, Ruby, PHP, C/C++, Swift, Dart, Elixir) and explains what's missing. Without these commands you can still have a feature implemented [without proof](#without-proof).
 - Git is optional. It is used for the change markers and **Open Changes** in the Folders view.
 
@@ -91,12 +91,30 @@ When a folder has no build or test commands yet, or you just want the code writt
 | `kodeS.taskTimeoutMinutes` | `60` | Active work per task run or chat answer; time waiting on you is not counted |
 | `kodeS.maxRepairCycles` | `3` | Automatic repair cycles after a failed proof (0 to 10; 0 turns automatic repair off, **Fix** still works) |
 | `kodeS.claudeExecutable` | empty | An installed `claude` to use instead of the downloaded runtime |
+| `kodeS.proxy` | empty | The proxy the Claude runtime uses, for example `http://proxy.example.com:8080` (see below) |
+| `kodeS.runtimeRegistry` | empty | An npm registry mirror to download the runtime from instead of registry.npmjs.org |
 
 The API key is not a setting: it stays in secret storage. The **Provider** setting links to **Update API key**, **Change credentials**, **Remove API key** and **Check setup**.
 
+## Behind a corporate proxy or firewall
+
+Kode-S makes two kinds of connections, and they are set up differently:
+
+- **The runtime download** (once, about 150 MB) goes through VS Code, so it uses the same proxy as VS Code: `http.proxy`, or the system proxy including auto-config (PAC) scripts. If your network blocks registry.npmjs.org:
+  - set `kodeS.runtimeRegistry` to your company's npm registry (Artifactory, Nexus, …), or
+  - run the `npm pack` command shown in the error (it uses your own npm settings) and then **Kode-S: Install Claude Runtime from File…**, or
+  - set `kodeS.claudeExecutable` to an installed `claude`.
+
+  Whatever the source, Kode-S installs the runtime only if it matches the hash it was built with.
+- **Calls to Claude** come from the runtime, a separate program that can't use VS Code's proxy detection. Kode-S gives it a proxy from, in order: `kodeS.proxy`, VS Code's `http.proxy`, the `HTTPS_PROXY` environment variable, or the fixed proxy in the Windows or macOS settings. If your computer gets its proxy from an auto-config (PAC) script, the runtime can't use it: set `kodeS.proxy`. Your IT department can tell you the address.
+  - A proxy that needs a password: `http://user:password@host:port` (kept out of the Kode-S log). Proxies that accept only Windows sign-in (NTLM or Kerberos) are not supported by the runtime.
+  - A network that inspects HTTPS: the runtime trusts the system's certificate store, so the company's root certificate must be installed there, or set `NODE_EXTRA_CA_CERTS` to a PEM file before starting VS Code. Client certificates use `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`.
+
+**Kode-S: Check Setup** tests the connection. When it fails, it names the proxy the runtime used and what to change. The log (**Kode-S: Show Log**) shows which proxy each check used.
+
 ## Commands
 
-All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Update API Key, Change Credentials, Remove API Key, Check Setup, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Ask Kode-S, Open Chat, Ask Kode-S About Selection, Show Requests, Review Request and Show Log. The Folders view adds **Ask Kode-S About This** on folders and files, and the Chats view has Rename, Delete and Stop.
+All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Update API Key, Change Credentials, Remove API Key, Check Setup, Install Claude Runtime from File, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Ask Kode-S, Open Chat, Ask Kode-S About Selection, Show Requests, Review Request and Show Log. The Folders view adds **Ask Kode-S About This** on folders and files, and the Chats view has Rename, Delete and Stop.
 
 ## Known limitations
 
@@ -108,7 +126,8 @@ All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Up
 
 ## Troubleshooting
 
-- **"Kode-S could not download the Claude runtime"**: the download goes to `registry.npmjs.org` and uses VS Code's proxy settings. Retry with **Kode-S: Check Setup**, or set `kodeS.claudeExecutable` to an installed `claude`.
+- **"Kode-S could not download the Claude runtime"**: the download goes to `registry.npmjs.org` (or `kodeS.runtimeRegistry`) and uses VS Code's proxy settings. Retry with **Kode-S: Check Setup**, or see [Behind a corporate proxy or firewall](#behind-a-corporate-proxy-or-firewall).
+- **"Claude could not be reached"**: the runtime's connection failed. The message says which proxy it used; see [Behind a corporate proxy or firewall](#behind-a-corporate-proxy-or-firewall).
 - **"The API key was rejected"**: check the key in the Claude Console and run **Kode-S: Update API Key**.
 - **Anything else**: **Kode-S: Show Log** opens the full log (command output and diagnostics; keys are never printed).
 

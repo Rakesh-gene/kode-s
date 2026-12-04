@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.8
+
+- **Works behind corporate proxies.** The Claude runtime is a separate program and never got VS Code's proxy, so behind a proxy Check Setup and every run failed to reach Claude. Kode-S now gives the runtime a proxy from the new `kodeS.proxy` setting, VS Code's `http.proxy`, the `HTTPS_PROXY` environment variable, or the Windows or macOS proxy settings.
+- **Clear network errors.** Check Setup reports a failed connection in seconds instead of after minutes of retries. It names the proxy the runtime used and says what to change: the proxy address, a proxy password, a PAC script the runtime can't use, or a company certificate. Runs that fail on the network say the same.
+- **Download the runtime from a company registry.** `kodeS.runtimeRegistry` points the one-time download at an npm mirror (Artifactory, Nexus, …), and **Kode-S: Install Claude Runtime from File…** installs a package fetched with `npm pack`. Both are checked against the pinned hash.
+- The runtime's certificate and client-certificate settings (`CLAUDE_CODE_CERT_STORE`, `CLAUDE_CODE_CLIENT_CERT`, `CLAUDE_CODE_CLIENT_KEY`, `CLAUDE_CODE_CLIENT_KEY_PASSPHRASE`) are passed on instead of being removed with other Claude variables.
+
 ## 0.2.7
 
 - **Update the API key after connecting.** **Kode-S: Update API Key** goes straight to the masked key input and replaces the saved key, then checks it (Escape keeps the saved key). It is linked from the **Provider** setting in Settings (Extensions › Kode-S) and listed in the Folders view's **…** menu with Change Credentials and Remove API Key.

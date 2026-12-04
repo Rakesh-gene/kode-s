@@ -66,7 +66,7 @@ For everything that is not a feature: questions about the code, finding things, 
 
 All are prefixed `Kode-S:`:
 
-- Setup: `Connect to Claude`, `Update API Key`, `Change Credentials`, `Remove API Key`, `Check Setup`
+- Setup: `Connect to Claude`, `Update API Key`, `Change Credentials`, `Remove API Key`, `Check Setup`, `Install Claude Runtime from File`
 - Kodespace: `Create Kodespace`, `Open Kodespace` (the saved kodespaces, plus Create, Import from File and Show Where Kodespaces Are Saved), `Import Kodespace from File`, `Close Kodespace`, `Delete Kodespace`, `Show Where Kodespaces Are Saved`, `Add Folder`, `Set Up Folder`, `Add Agent`, `Edit Agent`
 - Feature: `New Feature`, `Open Feature`, `Show Activity`, `Approve Spec`, `Implement`, `Continue`, `Fix Failures`, `Cancel Feature`, `Re-plan`
 - Chat: `Ask Kode-S`, `Open Chat`, `Ask Kode-S About Selection` (and, in the views, Ask Kode-S About This, Rename Chat, Delete Chat, Stop Answer)
@@ -86,6 +86,10 @@ All are prefixed `Kode-S:`:
 
 Model and effort used by a run always come from that run's agent profile in the kodespace. The two defaults only seed new agents.
 | `kodeS.claudeExecutable` | empty | Path to an installed `claude` executable to use instead of the runtime Kode-S downloads on first use (for machines that can't reach registry.npmjs.org) |
+| `kodeS.proxy` | empty | The proxy the Claude runtime process uses. Empty: `http.proxy`, then `HTTPS_PROXY`, then the system's fixed proxy (Windows, macOS). A PAC script can't be used by the runtime. |
+| `kodeS.runtimeRegistry` | empty | npm registry mirror for the runtime download; the pinned hash is still checked |
+
+Check Setup failures offer the place to fix them: **Connect to Claude** for credentials, **Proxy Setting** and **Show Log** for network failures (the message names the proxy used and what to change), **Install Runtime from File…** and **Registry Mirror Setting** when the runtime can't be downloaded.
 
 The API key is not a setting. It lives only in secret storage; the `kodeS.provider` setting's description links to Update API Key, Change Credentials, Remove API Key and Check Setup.
 

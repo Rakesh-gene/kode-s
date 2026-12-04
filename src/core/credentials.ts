@@ -43,22 +43,32 @@ export function credentialEnv(
 }
 
 /**
+ * The runtime's own network settings: which certificates it trusts and the client certificate
+ * for networks that require one. They select no sign-in, so they are kept.
+ */
+const CLAUDE_NETWORK_VARS = ['CLAUDE_CODE_CERT_STORE', 'CLAUDE_CODE_CLIENT_CERT', 'CLAUDE_CODE_CLIENT_KEY', 'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE'];
+
+/**
  * The agent child process environment: the host's environment without any inherited provider
  * variables (so exactly one source is active) and without inherited Claude session variables
  * (VS Code may itself run inside a Claude session, whose sign-in must never be borrowed),
- * plus the active credentials.
+ * plus the network settings (see network.ts) and the active credentials. When the network
+ * settings name a proxy, inherited proxy variables in any case are dropped, so the runtime
+ * can't pick a different one.
  */
-export function childEnv(base: NodeJS.ProcessEnv, credEnv: Record<string, string>): Record<string, string> {
+export function childEnv(base: NodeJS.ProcessEnv, credEnv: Record<string, string>, netEnv: Record<string, string> = {}): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(base)) {
     if (v === undefined) continue;
     const upper = k.toUpperCase();
     if (PROVIDER_VARS.includes(upper)) continue;
-    if (upper.startsWith('CLAUDE')) continue; // CLAUDECODE, CLAUDE_CODE_*, CLAUDE_CONFIG_DIR, …
+    if (upper.startsWith('CLAUDE') && !CLAUDE_NETWORK_VARS.includes(upper)) continue; // CLAUDECODE, CLAUDE_CODE_*, CLAUDE_CONFIG_DIR, …
     if (upper === 'ANTHROPIC_API_KEY' || upper === 'ANTHROPIC_AUTH_TOKEN') continue;
+    if (netEnv.HTTPS_PROXY && /^(HTTPS?|ALL)_PROXY$/.test(upper)) continue;
+    if (netEnv.NO_PROXY && upper === 'NO_PROXY') continue;
     out[k] = v;
   }
-  return { ...out, ...credEnv };
+  return { ...out, ...netEnv, ...credEnv };
 }
 
 /** The key source the runtime must report for these credentials, if it can be checked. */
