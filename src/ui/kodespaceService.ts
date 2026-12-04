@@ -404,6 +404,12 @@ export class KodespaceService {
    * remembered for ten minutes, so pages that ask often don't start the runtime each time.
    * Callers at the same time share one lookup, which gives up after 30 seconds.
    */
+  /** Forgets the model list, after the credentials changed (a gateway lists its own models). */
+  forgetModels(): void {
+    this.models = undefined;
+    this.modelsTriedAt = 0;
+  }
+
   async modelChoices(refresh = false): Promise<ModelChoice[] | undefined> {
     if (!refresh && this.models) return this.models;
     if (!refresh && this.modelsTriedAt && Date.now() - this.modelsTriedAt < MODEL_RETRY_MS) return undefined;

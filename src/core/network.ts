@@ -10,7 +10,7 @@ import * as path from 'node:path';
  * environment variables. So Kode-S picks a proxy and hands it over in those variables.
  */
 
-export type ProxyOrigin = 'kodeS.proxy' | 'http.proxy' | 'environment' | 'system';
+export type ProxyOrigin = 'kodeS.proxy' | 'gateway' | 'http.proxy' | 'environment' | 'system';
 
 /** The system's proxy settings (Windows Internet Options, macOS network settings). */
 export interface SystemProxy {
@@ -29,10 +29,20 @@ export interface ProxyChoice {
   pacUrl?: string;
 }
 
+/** Where the runtime sends its API calls: Anthropic, or a company gateway. */
+export interface NetworkTarget {
+  host: string;
+  /** Where the gateway is configured (for messages); undefined for Anthropic. */
+  gatewayFrom?: string;
+}
+
+export const ANTHROPIC_TARGET: NetworkTarget = { host: 'api.anthropic.com' };
+
 export interface NetworkSetup {
   /** Variables added to the runtime's environment. */
   env: Record<string, string>;
   choice: ProxyChoice;
+  target?: NetworkTarget;
 }
 
 const PROXY_KEYS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY'];
@@ -66,25 +76,52 @@ export function envProxy(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
+/** Comma-separated host lists combined, each host once. */
+function mergeHosts(...lists: (string | undefined)[]): string | undefined {
+  const out: string[] = [];
+  for (const l of lists) for (const h of (l ?? '').split(',').map((x) => x.trim()).filter(Boolean)) if (!out.includes(h)) out.push(h);
+  return out.length ? out.join(',') : undefined;
+}
+
 /**
- * The proxy for the runtime: `kodeS.proxy`, then VS Code's `http.proxy`, then the environment,
- * then the system's fixed proxy. A PAC script can't be used, so it is only reported.
+ * The proxy for the runtime: `kodeS.proxy`, then the gateway's own proxy variables, then VS
+ * Code's `http.proxy`, then the environment, then the system's fixed proxy. A PAC script can't
+ * be used, so it is only reported. Hosts already excluded in NO_PROXY stay excluded.
+ *
+ * `sameAsClaudeCode`: the gateway comes from the Claude Code extension's settings, so the
+ * runtime gets what that extension gives it (its variables, else the environment) and nothing
+ * Kode-S would add (`http.proxy`, the system proxy).
  */
-export function chooseProxy(o: { kodeSProxy?: string; httpProxy?: string; httpNoProxy?: string[]; env: NodeJS.ProcessEnv; system?: SystemProxy }): ProxyChoice {
-  const noProxy = o.httpNoProxy?.map((h) => h.trim()).filter(Boolean).join(',') || undefined;
+export function chooseProxy(o: {
+  kodeSProxy?: string;
+  httpProxy?: string;
+  httpNoProxy?: string[];
+  env: NodeJS.ProcessEnv;
+  system?: SystemProxy;
+  gatewayEnv?: Record<string, string>;
+  sameAsClaudeCode?: boolean;
+}): ProxyChoice {
+  const envNoProxy = envGet(o.env, 'NO_PROXY');
+  const noProxy = mergeHosts(o.httpNoProxy?.join(','), envNoProxy);
   const own = normalizeProxyUrl(o.kodeSProxy);
-  if (own) return { url: own, origin: 'kodeS.proxy', noProxy };
-  const vscodeProxy = normalizeProxyUrl(o.httpProxy);
+  if (own) return { url: own, origin: 'kodeS.proxy', noProxy: mergeHosts(noProxy, o.gatewayEnv && envGet(o.gatewayEnv, 'NO_PROXY')) };
+  const fromGateway = o.gatewayEnv && envProxy(o.gatewayEnv);
+  if (fromGateway) return { url: fromGateway, origin: 'gateway', noProxy: envGet(o.gatewayEnv!, 'NO_PROXY') };
+  const vscodeProxy = o.sameAsClaudeCode ? undefined : normalizeProxyUrl(o.httpProxy);
   if (vscodeProxy) return { url: vscodeProxy, origin: 'http.proxy', noProxy };
   const fromEnv = envProxy(o.env);
-  if (fromEnv) return { url: fromEnv, origin: 'environment', noProxy: envGet(o.env, 'NO_PROXY') };
-  if (o.system?.url) return { url: o.system.url, origin: 'system', noProxy: o.system.noProxy };
+  if (fromEnv) return { url: fromEnv, origin: 'environment', noProxy: envNoProxy };
+  if (o.sameAsClaudeCode) return {};
+  if (o.system?.url) return { url: o.system.url, origin: 'system', noProxy: mergeHosts(o.system.noProxy, envNoProxy) };
   return o.system?.pacUrl ? { pacUrl: o.system.pacUrl } : {};
 }
 
-/** The variables that give the runtime the chosen proxy. An inherited proxy is passed on as it is. */
+/**
+ * The variables that give the runtime the chosen proxy. An inherited proxy, or the gateway's
+ * own, reaches the runtime as it is.
+ */
 export function proxyEnv(choice: ProxyChoice): Record<string, string> {
-  if (!choice.url || choice.origin === 'environment') return {};
+  if (!choice.url || choice.origin === 'environment' || choice.origin === 'gateway') return {};
   return { HTTPS_PROXY: choice.url, HTTP_PROXY: choice.url, ...(choice.noProxy ? { NO_PROXY: choice.noProxy } : {}) };
 }
 
@@ -109,8 +146,16 @@ export function proxyPassword(url: string | undefined): string | undefined {
   }
 }
 
+const ORIGIN_NAMES: Record<ProxyOrigin, string> = {
+  'kodeS.proxy': 'kodeS.proxy',
+  gateway: 'the gateway settings',
+  'http.proxy': 'http.proxy',
+  environment: 'the environment',
+  system: 'the system settings',
+};
+
 export function describeChoice(c: ProxyChoice): string {
-  if (c.url) return `proxy ${displayProxy(c.url)} (from ${c.origin === 'system' ? 'the system settings' : c.origin === 'environment' ? 'the environment' : c.origin})`;
+  if (c.url) return `proxy ${displayProxy(c.url)} (from ${ORIGIN_NAMES[c.origin ?? 'environment']})`;
   if (c.pacUrl) return `no proxy (the system uses the auto-config script ${c.pacUrl}, which the Claude runtime can't use)`;
   return 'no proxy (direct connection)';
 }
@@ -234,19 +279,26 @@ export function networkProblem(text: string | undefined): NetworkProblem | undef
   return undefined;
 }
 
-/** What to do about a network problem, given the proxy the runtime used. */
-export function networkAdvice(problem: NetworkProblem, choice: ProxyChoice): string {
+/** What to do about a network problem, given the proxy the runtime used and where it was going. */
+export function networkAdvice(problem: NetworkProblem, choice: ProxyChoice, target: NetworkTarget = ANTHROPIC_TARGET): string {
   const via = choice.url ? `The Claude runtime used ${describeChoice(choice)}.` : '';
+  const gateway = target.gatewayFrom;
+  const dest = gateway ? `the gateway ${target.host}` : target.host;
+  // A gateway inside the company network is reached directly; the proxy is for the internet.
+  const direct = gateway ? ` If the gateway is inside your company network, add ${target.host} to NO_PROXY in ${gateway} so the runtime reaches it directly.` : '';
   switch (problem) {
     case 'proxy-auth':
-      return `${via} The proxy asks for a user name and password: put them in the kodeS.proxy setting as http://user:password@host:port (Kode-S keeps them out of its log). Proxies that only accept Windows sign-in (NTLM or Kerberos) are not supported by the Claude runtime; ask IT for a proxy that takes a password, or for an exception for api.anthropic.com.`.trim();
+      return `${via} The proxy asks for a user name and password: put them in the kodeS.proxy setting as http://user:password@host:port (Kode-S keeps them out of its log). Proxies that only accept Windows sign-in (NTLM or Kerberos) are not supported by the Claude runtime.${direct || ' Ask IT for a proxy that takes a password, or for an exception for api.anthropic.com.'}`.trim();
     case 'proxy-refused':
-      return `${via} The proxy refused the connection to api.anthropic.com: it may need a user name and password (http://user:password@host:port in kodeS.proxy), or it does not allow api.anthropic.com, which your IT department can change.`.trim();
+      return gateway
+        ? `${via} The proxy refused the connection to ${dest}.${direct} If the gateway must be reached through a proxy, check that the proxy is the one your other tools use for it (HTTPS_PROXY in ${gateway}, or kodeS.proxy) and whether it needs a user name and password.`.trim()
+        : `${via} The proxy refused the connection to api.anthropic.com: it may need a user name and password (http://user:password@host:port in kodeS.proxy), or it does not allow api.anthropic.com, which your IT department can change.`.trim();
     case 'certificate':
       return `${via} Your network appears to inspect HTTPS traffic. The Claude runtime trusts the system's certificate store, so your company's root certificate must be installed there; or set the NODE_EXTRA_CA_CERTS environment variable to a PEM file containing it and restart VS Code.`.trim();
     case 'connection':
-      if (choice.url) return `${via} Check that this proxy is right and allows api.anthropic.com, or set kodeS.proxy to the proxy to use.`;
+      if (choice.url) return `${via} Check that this proxy is right and allows ${dest}, or set kodeS.proxy to the proxy to use.${direct}`;
       if (choice.pacUrl) return `This computer picks its proxy with an auto-config script (${choice.pacUrl}), which the Claude runtime can't use. Set kodeS.proxy to the proxy it names for internet sites (for example http://proxy.example.com:8080; your IT department can tell you), then run Check Setup again.`;
+      if (gateway) return `The Claude runtime connected directly to the gateway ${target.host}, without a proxy. Check the gateway address (ANTHROPIC_BASE_URL) in ${gateway}. If your network needs a proxy to reach it, add HTTPS_PROXY there or set kodeS.proxy.`;
       return 'No proxy is set for the Claude runtime, so it connected directly to api.anthropic.com. Behind a corporate proxy, set kodeS.proxy (for example http://proxy.example.com:8080), or ask IT to allow api.anthropic.com.';
   }
 }

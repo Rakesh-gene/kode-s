@@ -13,6 +13,8 @@ export interface AgentAdapter {
   start(run: AgentRunSpec): AgentRun;
   /** Models the runtime reports as available (for the agent editor). */
   listModels?(): Promise<{ id: string; name: string; supportsEffort?: boolean }[]>;
+  /** The model a run actually asks for, when the adapter renames it (a gateway's own model names). */
+  resolveModel?(model: string): string;
 }
 
 export interface AgentRunSpec {

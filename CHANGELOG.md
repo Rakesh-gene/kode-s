@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.9
+
+- **Company gateway.** **Connect to Claude › Company gateway** sends every Claude call through your company's LLM gateway (`ANTHROPIC_BASE_URL`):
+  - **Use the Claude Code extension's settings**: Kode-S gives its Claude runtime exactly what that extension gives it from `claudeCode.environmentVariables`: gateway address, gateway token as a Bearer token (`ANTHROPIC_AUTH_TOKEN`), the gateway's model names, extra headers, and its `HTTPS_PROXY`/`NO_PROXY`. Read each time, never copied.
+  - **Enter the gateway address and token**: token in VS Code secret storage, sent as `Authorization: Bearer` or `x-api-key`; more variables in `kodeS.gateway.environmentVariables`.
+  - Agents set to Claude Opus, Sonnet or Haiku use the gateway's model of the same family, so existing kodespaces keep working. The runtime's background requests to Anthropic are turned off.
+  - Check Setup, run errors and the log name the gateway; a rejected token says which variable was sent and from where. **Update API Key** replaces the gateway token, or says where to change it.
+- **Fixed:** when Kode-S chose the proxy (`kodeS.proxy`, `http.proxy` or the system proxy), it replaced `NO_PROXY` instead of adding to it, so hosts meant to be reached directly went through the proxy.
+- Network advice no longer tells you to ask IT about api.anthropic.com when the runtime was going to a gateway.
+- The status bar shows Kode-S's state as soon as VS Code starts, instead of after the menus are updated.
+
 ## 0.2.8
 
 - **Works behind corporate proxies.** The Claude runtime is a separate program and never got VS Code's proxy, so behind a proxy Check Setup and every run failed to reach Claude. Kode-S now gives the runtime a proxy from the new `kodeS.proxy` setting, VS Code's `http.proxy`, the `HTTPS_PROXY` environment variable, or the Windows or macOS proxy settings.

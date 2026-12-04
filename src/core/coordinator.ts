@@ -1052,8 +1052,10 @@ export class Coordinator {
     if (!folder) throw new StopError('blocked', `The folder "${o.folderAlias}" is not in the kodespace.`);
 
     const known = await this.knownModels();
-    if (known && known.length > 0 && !known.includes(agent.model)) {
-      throw new StopError('blocked', `The agent "${o.agentName}" uses the model "${agent.model}", which the runtime does not offer (${known.join(', ')}). Edit the agent.`);
+    const runModel = this.resolveModel(agent.model);
+    if (known && known.length > 0 && !known.includes(runModel)) {
+      const named = runModel === agent.model ? `"${agent.model}"` : `"${agent.model}" (asked for as "${runModel}")`;
+      throw new StopError('blocked', `The agent "${o.agentName}" uses the model ${named}, which the runtime does not offer (${known.join(', ')}). Edit the agent.`);
     }
 
     const remaining = f.budgetUsd - f.costUsd;
@@ -1212,6 +1214,17 @@ export class Coordinator {
    * Models the runtime offers, cached for ten minutes (a failure too). Unknown when the runtime
    * can't tell or does not answer within 30 seconds. Callers at the same time share one lookup.
    */
+  /** The model a run with this model asks for: a gateway names Claude models itself. */
+  resolveModel(model: string): string {
+    return this.d.adapter.resolveModel?.(model) ?? model;
+  }
+
+  /** Forgets the cached model list, after the credentials changed (a gateway lists its own). */
+  forgetModels(): void {
+    this.modelCache = undefined;
+    this.modelLookup = undefined;
+  }
+
   private async knownModels(): Promise<string[] | undefined> {
     const adapter = this.d.adapter;
     if (!adapter.listModels) return undefined;

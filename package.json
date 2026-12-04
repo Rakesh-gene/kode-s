@@ -2,7 +2,7 @@
   "name": "kode-s",
   "displayName": "Kode-S",
   "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "publisher": "RakeshRajaiah",
   "author": {
     "name": "Rakesh-gene"
@@ -602,9 +602,17 @@
           "type": "string",
           "enum": [
             "anthropic",
+            "gateway",
             "bedrock",
             "vertex",
             "foundry"
+          ],
+          "enumDescriptions": [
+            "An Anthropic API key from the Claude Console.",
+            "A company LLM gateway (ANTHROPIC_BASE_URL): the Claude Code extension's settings, or the kodeS.gateway settings.",
+            "Amazon Bedrock (preview).",
+            "Google Vertex AI (preview).",
+            "Microsoft Foundry (preview)."
           ],
           "default": "anthropic",
           "order": 0,
@@ -684,6 +692,49 @@
           "pattern": "^$|^(https?://)?([^\\s:@/]+(:[^\\s@/]*)?@)?[^\\s:/@]+(:\\d+)?/?$",
           "patternErrorMessage": "A proxy address such as http://proxy.example.com:8080 (or http://user:password@proxy.example.com:8080).",
           "markdownDescription": "The proxy the Claude runtime uses to reach Claude, for example `http://proxy.example.com:8080`. The runtime is a separate program: it can't use VS Code's proxy detection or a proxy auto-config (PAC) script. When this is empty, Kode-S uses `#http.proxy#`, then the `HTTPS_PROXY` environment variable, then the system's fixed proxy. A proxy that needs a password takes it in the address (`http://user:password@host:port`); it is stored in your settings file and kept out of the Kode-S log. Run **Kode-S: Check Setup** to test it."
+        },
+        "kodeS.gateway.source": {
+          "type": "string",
+          "enum": [
+            "claudeCode",
+            "kodeS"
+          ],
+          "enumDescriptions": [
+            "The Claude Code extension's claudeCode.environmentVariables (ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, model names, proxy), read every time.",
+            "kodeS.gateway.url, the token saved by Connect to Claude, and kodeS.gateway.environmentVariables."
+          ],
+          "default": "claudeCode",
+          "order": 3,
+          "markdownDescription": "Where a company gateway is set up, when `#kodeS.provider#` is `gateway`. Choose it with [Connect to Claude](command:kodeS.connect) › Company gateway."
+        },
+        "kodeS.gateway.url": {
+          "type": "string",
+          "default": "",
+          "order": 4,
+          "markdownDescription": "The gateway address (`ANTHROPIC_BASE_URL`), when `#kodeS.gateway.source#` is `kodeS`. The token is kept in VS Code secret storage: set it with [Connect to Claude](command:kodeS.connect) or [Update API Key](command:kodeS.updateApiKey)."
+        },
+        "kodeS.gateway.auth": {
+          "type": "string",
+          "enum": [
+            "bearer",
+            "x-api-key"
+          ],
+          "enumDescriptions": [
+            "Authorization: Bearer (ANTHROPIC_AUTH_TOKEN). Most gateways.",
+            "x-api-key (ANTHROPIC_API_KEY), for gateways that take an Anthropic-style key."
+          ],
+          "default": "bearer",
+          "order": 5,
+          "description": "How the gateway takes the token, when kodeS.gateway.source is kodeS."
+        },
+        "kodeS.gateway.environmentVariables": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "order": 6,
+          "markdownDescription": "More variables for the Claude runtime when `#kodeS.gateway.source#` is `kodeS`, for example `ANTHROPIC_DEFAULT_OPUS_MODEL` (the gateway's model names), `ANTHROPIC_CUSTOM_HEADERS`, `HTTPS_PROXY` and `NO_PROXY`."
         },
         "kodeS.runtimeRegistry": {
           "type": "string",

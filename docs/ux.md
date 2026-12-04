@@ -23,6 +23,7 @@ Product wording follows Anthropic's branding rules: the agent is called "Claude"
 
 1. **Connect.** The welcome view shows **Connect to Claude** when no credentials are set. Choose:
    - **API key**: a masked input box; the key is saved to VS Code secret storage and checked with a minimal call.
+   - **Company gateway**: *Use the Claude Code extension's settings* (offered when `claudeCode.environmentVariables` has `ANTHROPIC_BASE_URL`; shows the gateway host and the variable names, never the token), or *Enter the gateway address and token* (address, masked token saved to secret storage, Bearer or x-api-key).
    - **Amazon Bedrock / Google Vertex AI / Microsoft Foundry**: a short form for region, project or resource; the existing cloud credentials on the machine are used.
 
    **Kode-S: Update API Key** goes straight to the masked input and replaces the saved key (Escape keeps it). **Kode-S: Change Credentials** (choose the provider again) and **Kode-S: Remove API Key** are always available. The Folders view's **…** menu lists all three when they apply, and the `kodeS.provider` setting links to them in the Settings editor.
@@ -76,7 +77,9 @@ All are prefixed `Kode-S:`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `kodeS.provider` | `anthropic` | `anthropic`, `bedrock`, `vertex` or `foundry` |
+| `kodeS.provider` | `anthropic` | `anthropic`, `gateway`, `bedrock`, `vertex` or `foundry` |
+| `kodeS.gateway.source` | `claudeCode` | `claudeCode`: the Claude Code extension's `claudeCode.environmentVariables`, read on every run; `kodeS`: the three settings below |
+| `kodeS.gateway.url` / `.auth` / `.environmentVariables` | empty / `bearer` / none | A gateway entered in Kode-S; the token is in secret storage |
 | `kodeS.defaultModel` | `claude-opus-5-5` | Model given to newly created agents (D5) |
 | `kodeS.defaultEffort` | `high` | Effort given to newly created agents |
 | `kodeS.featureBudgetUsd` | `10` | Default budget per feature |

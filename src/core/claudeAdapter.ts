@@ -1,8 +1,8 @@
 import * as path from 'node:path';
 import type { CanUseTool, HookCallback, Options, PermissionResult, Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentAdapter, AgentEvent, AgentRequest, AgentRun, AgentRunResult, AgentRunSpec, Decision, Question } from './agent';
-import { childEnv, expectedKeySource } from './credentials';
-import { networkAdvice, networkProblem, describeChoice, type NetworkSetup, type ProxyChoice } from './network';
+import { childEnv, gatewayHost, keySourceAllowed, mapModel } from './credentials';
+import { networkAdvice, networkProblem, describeChoice, type NetworkSetup, type NetworkTarget, type ProxyChoice } from './network';
 import type { RunUsage } from './types';
 import { AsyncQueue, isInside } from './util';
 
@@ -76,7 +76,8 @@ export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extra
     cwd: spec.folder,
     additionalDirectories: spec.otherFolders,
     settingSources: ['project', 'local'],
-    model: spec.agent.model,
+    // A gateway's own name for a Claude model (ANTHROPIC_DEFAULT_*_MODEL).
+    model: mapModel(spec.agent.model, cred),
     effort: spec.agent.effort,
     systemPrompt: {
       type: 'preset',
@@ -208,7 +209,7 @@ export class ClaudeAdapter implements AgentAdapter {
       let error: string | undefined;
       let net: NetworkSetup | undefined;
       // A failure caused by the network says which proxy was used and what to change.
-      const explain = (err: string, detail = '') => withNetworkAdvice(err, detail, net?.choice);
+      const explain = (err: string, detail = '') => withNetworkAdvice(err, detail, net?.choice, net?.target);
       try {
         net = await this.networkSetup();
         const options = buildOptions(spec, this.cfg, { abortController, canUseTool, exe: await this.cfg.claudeExecutable?.(), netEnv: net.env });
@@ -374,10 +375,17 @@ export class ClaudeAdapter implements AgentAdapter {
     return (await this.cfg.network?.()) ?? { env: {}, choice: {} };
   }
 
+  /** The model a run with this model actually asks for (a gateway's own name for it). */
+  resolveModel(model: string): string {
+    return mapModel(model, this.cfg.credentialEnv());
+  }
+
   /** Check Setup: starts the runtime and makes one minimal call. */
-  async checkSetup(model: string): Promise<CheckResult> {
+  async checkSetup(requestedModel: string): Promise<CheckResult> {
     const cred = this.cfg.credentialEnv();
     if (!cred) return { ok: false, kind: 'no-credentials', message: 'No credentials are set. Run "Kode-S: Connect to Claude".' };
+    const model = mapModel(requestedModel, cred);
+    const host = gatewayHost(cred);
     let query: QueryFn;
     try {
       query = await this.queryFn();
@@ -385,7 +393,7 @@ export class ClaudeAdapter implements AgentAdapter {
       return { ok: false, kind: 'runtime-missing', message: `The Claude agent runtime could not be loaded: ${(err as Error).message}` };
     }
     const net = await this.networkSetup();
-    this.cfg.log?.(`Check Setup: the Claude runtime uses ${describeChoice(net.choice)}.`);
+    this.cfg.log?.(`Check Setup: the Claude runtime calls ${host ? `the gateway ${host}` : 'api.anthropic.com'} with model ${model}, using ${describeChoice(net.choice)}.`);
     const abortController = new AbortController();
     const options: Options = {
       abortController,
@@ -424,21 +432,21 @@ export class ClaudeAdapter implements AgentAdapter {
         }
         if (msg.type === 'result') {
           const r = msg as { subtype: string; is_error?: boolean; result?: string };
-          if (assistantError === 'authentication_failed') return { ok: false, kind: 'invalid-key', message: 'The API key was rejected. Check it in the Claude Console and run "Kode-S: Update API Key".' };
-          if (assistantError === 'model_not_found') return { ok: false, kind: 'model', message: `The model "${model}" is not available for these credentials.` };
-          if (r.subtype === 'success' && !r.is_error) return { ok: true, kind: 'ok', message: 'Claude is reachable and the credentials work.' };
+          if (assistantError === 'authentication_failed') return { ok: false, kind: 'invalid-key', message: rejectedMessage(cred, net.target) };
+          if (assistantError === 'model_not_found') return { ok: false, kind: 'model', message: modelMessage(model, net.target) };
+          if (r.subtype === 'success' && !r.is_error) return { ok: true, kind: 'ok', message: host ? `Claude is reachable through the gateway ${host} and the gateway token works.` : 'Claude is reachable and the credentials work.' };
           // The runtime's own words ("Unable to connect to API (ECONNREFUSED)") say more than its error code.
           const detail = r.result || assistantText || assistantError || r.subtype;
-          return networkResult(detail, net.choice) ?? { ok: false, kind: 'other', message: `The check call failed: ${detail}` };
+          return networkResult(detail, net.choice, net.target) ?? { ok: false, kind: 'other', message: `The check call failed: ${detail}` };
         }
       }
       return { ok: false, kind: 'other', message: 'The runtime ended without a result.' };
     } catch (err) {
       const msg = (err as Error).message ?? String(err);
-      if (timedOut) return { ok: false, kind: 'network', message: `Claude did not answer within 2 minutes. ${networkAdvice('connection', net.choice)}` };
+      if (timedOut) return { ok: false, kind: 'network', message: `Claude did not answer within 2 minutes. ${networkAdvice('connection', net.choice, net.target)}` };
       if (/ENOENT|not found|spawn|executable/i.test(msg)) return { ok: false, kind: 'runtime-missing', message: `The Claude agent runtime did not start: ${msg}. Run Check Setup again to download it, or set kodeS.claudeExecutable to an installed claude.` };
-      if (/401|authentication|invalid x-api-key|api key/i.test(msg)) return { ok: false, kind: 'invalid-key', message: 'The API key was rejected. Run "Kode-S: Update API Key".' };
-      return networkResult(msg, net.choice) ?? { ok: false, kind: 'other', message: msg };
+      if (/401|authentication|invalid x-api-key|api key/i.test(msg)) return { ok: false, kind: 'invalid-key', message: rejectedMessage(cred, net.target) };
+      return networkResult(msg, net.choice, net.target) ?? { ok: false, kind: 'other', message: msg };
     } finally {
       clearTimeout(timer);
     }
@@ -451,27 +459,41 @@ export interface CheckResult {
   message: string;
 }
 
-function networkResult(detail: string, choice: ProxyChoice): CheckResult | undefined {
+function networkResult(detail: string, choice: ProxyChoice, target: NetworkTarget | undefined): CheckResult | undefined {
   const problem = networkProblem(detail);
   if (!problem) return undefined;
-  return { ok: false, kind: 'network', message: `Claude could not be reached: ${detail.trim().replace(/[.\s]*$/, '.')} ${networkAdvice(problem, choice)}` };
+  const what = target?.gatewayFrom ? `The gateway ${target.host} could not be reached` : 'Claude could not be reached';
+  return { ok: false, kind: 'network', message: `${what}: ${detail.trim().replace(/[.\s]*$/, '.')} ${networkAdvice(problem, choice, target)}` };
+}
+
+/** A rejected key or gateway token: what to check, and where. */
+function rejectedMessage(cred: Record<string, string>, target: NetworkTarget | undefined): string {
+  const host = target?.gatewayFrom ? target.host : gatewayHost(cred);
+  if (!host) return 'The API key was rejected. Check it in the Claude Console and run "Kode-S: Update API Key".';
+  const token = cred.ANTHROPIC_AUTH_TOKEN ? 'ANTHROPIC_AUTH_TOKEN (sent as a Bearer token)' : 'ANTHROPIC_API_KEY (sent as x-api-key)';
+  return `The gateway ${host} rejected the token. Kode-S sent ${token}${target?.gatewayFrom ? ` from ${target.gatewayFrom}` : ''}: check that it is current and is the one your gateway expects.`;
+}
+
+function modelMessage(model: string, target: NetworkTarget | undefined): string {
+  if (!target?.gatewayFrom) return `The model "${model}" is not available for these credentials.`;
+  return `The gateway ${target.host} does not offer the model "${model}". Choose one of its models for the agent, or set ANTHROPIC_DEFAULT_OPUS_MODEL (and _SONNET_, _HAIKU_) in ${target.gatewayFrom} to the gateway's names.`;
 }
 
 /** Adds what to do when a run failed because of the network. */
-export function withNetworkAdvice(error: string, detail: string, choice: ProxyChoice | undefined): string {
+export function withNetworkAdvice(error: string, detail: string, choice: ProxyChoice | undefined, target?: NetworkTarget): string {
   const problem = networkProblem(`${error} ${detail}`);
   if (!problem) return error;
   const text = networkProblem(detail) ? detail.trim() : error;
-  return `${text.replace(/[.\s]*$/, '.')} ${networkAdvice(problem, choice ?? {})}`;
+  return `${text.replace(/[.\s]*$/, '.')} ${networkAdvice(problem, choice ?? {}, target)}`;
 }
 
 /** Kode-S only ever uses the credentials it passed; any other sign-in is refused (T4). */
 function keySourceProblem(msg: unknown, cred: Record<string, string> | undefined): string | undefined {
   const m = msg as { type?: string; subtype?: string; apiKeySource?: string };
   if (m.type !== 'system' || m.subtype !== 'init' || !cred) return undefined;
-  const expected = expectedKeySource(cred);
-  if (expected && m.apiKeySource && m.apiKeySource !== expected) {
-    return `The Claude runtime chose a different sign-in (${m.apiKeySource}) instead of your API key, so Kode-S stopped. Remove other Claude credentials from the environment and try again.`;
+  if (!keySourceAllowed(cred, m.apiKeySource)) {
+    const own = cred.ANTHROPIC_API_KEY ? 'your API key' : 'the gateway token';
+    return `The Claude runtime chose a different sign-in (${m.apiKeySource}) instead of ${own}, so Kode-S stopped. Remove other Claude credentials from the environment and try again.`;
   }
   return undefined;
 }

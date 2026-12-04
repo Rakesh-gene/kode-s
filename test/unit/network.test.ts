@@ -50,12 +50,32 @@ describe('the proxy for the Claude runtime', () => {
   it('prefers kodeS.proxy, then http.proxy, then the environment, then the system proxy', () => {
     const env = { https_proxy: 'http://env.example:3128', NO_PROXY: 'internal.example' };
     const system = { url: 'http://system.example:8080', noProxy: '.corp.example' };
-    expect(chooseProxy({ kodeSProxy: 'own.example:1', httpProxy: 'http://vscode.example:2', httpNoProxy: ['a.example', ' b.example '], env, system })).toEqual({ url: 'http://own.example:1', origin: 'kodeS.proxy', noProxy: 'a.example,b.example' });
-    expect(chooseProxy({ httpProxy: 'http://vscode.example:2', env, system })).toEqual({ url: 'http://vscode.example:2', origin: 'http.proxy', noProxy: undefined });
+    expect(chooseProxy({ kodeSProxy: 'own.example:1', httpProxy: 'http://vscode.example:2', httpNoProxy: ['a.example', ' b.example '], env, system })).toEqual({ url: 'http://own.example:1', origin: 'kodeS.proxy', noProxy: 'a.example,b.example,internal.example' });
+    expect(chooseProxy({ httpProxy: 'http://vscode.example:2', env, system })).toEqual({ url: 'http://vscode.example:2', origin: 'http.proxy', noProxy: 'internal.example' });
     expect(chooseProxy({ env, system })).toEqual({ url: 'http://env.example:3128', origin: 'environment', noProxy: 'internal.example' });
     expect(chooseProxy({ env: {}, system })).toEqual({ url: 'http://system.example:8080', origin: 'system', noProxy: '.corp.example' });
     expect(chooseProxy({ env: {}, system: { pacUrl: 'http://wpad/proxy.pac' } })).toEqual({ pacUrl: 'http://wpad/proxy.pac' });
     expect(chooseProxy({ env: {} })).toEqual({});
+  });
+
+  it('keeps hosts the environment already excludes when Kode-S picks the proxy', () => {
+    const env = { NO_PROXY: 'llm-gateway.corp.example,localhost' };
+    expect(chooseProxy({ kodeSProxy: 'p:1', httpNoProxy: ['a.example'], env }).noProxy).toBe('a.example,llm-gateway.corp.example,localhost');
+    expect(chooseProxy({ httpProxy: 'http://p:1', env }).noProxy).toBe('llm-gateway.corp.example,localhost');
+    expect(chooseProxy({ env, system: { url: 'http://system:8080', noProxy: '.corp.example' } }).noProxy).toBe('.corp.example,llm-gateway.corp.example,localhost');
+  });
+
+  it("uses a gateway's own proxy; set up for the Claude Code extension, it adds nothing that extension would not", () => {
+    const gatewayEnv = { ANTHROPIC_BASE_URL: 'https://gw.corp.example', HTTPS_PROXY: 'http://zscaler.corp.example:9000', NO_PROXY: 'localhost' };
+    expect(chooseProxy({ httpProxy: 'http://vscode:1', env: { HTTPS_PROXY: 'http://env:2' }, gatewayEnv })).toEqual({ url: 'http://zscaler.corp.example:9000', origin: 'gateway', noProxy: 'localhost' });
+    expect(proxyEnv({ url: 'http://zscaler.corp.example:9000', origin: 'gateway' })).toEqual({});
+    // kodeS.proxy still wins, as the user's explicit choice.
+    expect(chooseProxy({ kodeSProxy: 'own:3', env: {}, gatewayEnv }).origin).toBe('kodeS.proxy');
+    const noProxyVars = { ANTHROPIC_BASE_URL: 'https://gw.corp.example' };
+    const system = { url: 'http://system:8080' };
+    expect(chooseProxy({ httpProxy: 'http://vscode:1', env: {}, system, gatewayEnv: noProxyVars, sameAsClaudeCode: true })).toEqual({});
+    expect(chooseProxy({ httpProxy: 'http://vscode:1', env: { HTTPS_PROXY: 'http://env:2' }, system, gatewayEnv: noProxyVars, sameAsClaudeCode: true }).origin).toBe('environment');
+    expect(chooseProxy({ env: {}, system, gatewayEnv: noProxyVars }).origin).toBe('system');
   });
 
   it('hands the runtime the chosen proxy, but passes an inherited one on untouched', () => {
@@ -120,6 +140,11 @@ describe('network failures', () => {
     expect(networkAdvice('connection', { url: 'http://p.example:8080', origin: 'system' })).toMatch(/used proxy http:\/\/p\.example:8080 \(from the system settings\)\. Check that this proxy .* allows api\.anthropic\.com/);
     expect(networkAdvice('certificate', {})).toMatch(/system's certificate store.*NODE_EXTRA_CA_CERTS/);
     expect(networkAdvice('proxy-auth', { url: 'http://p.example:8080', origin: 'http.proxy' })).toMatch(/http:\/\/user:password@host:port.*NTLM or Kerberos/);
+    const gw = { host: 'llm-gateway.corp.example', gatewayFrom: "the Claude Code extension's settings (claudeCode.environmentVariables)" };
+    const refused = networkAdvice('proxy-refused', { url: 'http://zscaler:9000', origin: 'environment' }, gw);
+    expect(refused).toMatch(/refused the connection to the gateway llm-gateway\.corp\.example\. If the gateway is inside your company network, add llm-gateway\.corp\.example to NO_PROXY in the Claude Code extension's settings/);
+    expect(refused).not.toMatch(/api\.anthropic\.com|IT department/);
+    expect(networkAdvice('connection', {}, gw)).toMatch(/connected directly to the gateway llm-gateway\.corp\.example, without a proxy\. Check the gateway address \(ANTHROPIC_BASE_URL\)/);
     expect(networkAdvice('proxy-refused', { url: 'http://p.example:8080', origin: 'kodeS.proxy' })).toBe(
       'The Claude runtime used proxy http://p.example:8080 (from kodeS.proxy). The proxy refused the connection to api.anthropic.com: it may need a user name and password (http://user:password@host:port in kodeS.proxy), or it does not allow api.anthropic.com, which your IT department can change.',
     );

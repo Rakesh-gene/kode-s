@@ -53,7 +53,7 @@ export interface Api {
   storageDir: string;
   webviewTraffic: string[];
   trees: Record<string, { getChildren(n?: unknown): Promise<{ label?: unknown; description?: unknown; children?: unknown; contextValue?: string }[]> }>;
-  statusText(): { main: string; bell?: string };
+  statusText(): { main: string; bell?: string; tooltip?: string };
   setAdapter(a: unknown): void;
   network(): Promise<{ env: Record<string, string>; choice: { url?: string; origin?: string; pacUrl?: string } }>;
   downloadRuntime(o: { manifest: Record<string, { name: string; version: string; url: string; integrity: string }>; storageDir: string; key: string }): Promise<string>;

@@ -54,6 +54,8 @@ export interface ChatDeps {
   saveKodespace: (ks: Kodespace) => Promise<void>;
   /** The model IDs the runtime offers (cached), or undefined when it can't tell. */
   knownModels?: () => Promise<string[] | undefined>;
+  /** The model a run asks for (a gateway's own name for a Claude model). */
+  resolveModel?: (model: string) => string;
   log?: (line: string) => void;
 }
 
@@ -267,7 +269,7 @@ export class ChatService {
     const { model, effort } = chatModel(ks, chat);
     // A model the runtime does not offer would fail at start; say so instead (as features do).
     const known = await this.d.knownModels?.().catch(() => undefined);
-    if (model && known?.length && !known.includes(model)) {
+    if (model && known?.length && !known.includes(this.d.resolveModel?.(model) ?? model)) {
       throw new Error(
         chat.model
           ? `This chat's model "${model}" is not offered by the runtime (${known.join(', ')}). Choose another model in the chat header, or the agent's.`

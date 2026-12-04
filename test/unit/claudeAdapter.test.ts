@@ -387,6 +387,58 @@ describe('ClaudeAdapter runs (recorded streams)', () => {
     expect(t.message).toMatch(/certificate store.*NODE_EXTRA_CA_CERTS/);
   });
 
+  const gatewayCred = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ANTHROPIC_BASE_URL: 'https://llm-gateway.corp.example', ANTHROPIC_AUTH_TOKEN: 'gw-token-0123456789', ANTHROPIC_DEFAULT_OPUS_MODEL: 'corp-opus', ANTHROPIC_DEFAULT_SONNET_MODEL: 'corp-sonnet' };
+  const gatewayNet = { env: {}, choice: {}, target: { host: 'llm-gateway.corp.example', gatewayFrom: "the Claude Code extension's settings (claudeCode.environmentVariables)" } };
+
+  it("a gateway run gets the gateway's variables and model names, and its Bearer token is accepted as the sign-in", async () => {
+    const { fn, seen } = recorded(async function* () {
+      yield { ...init, apiKeySource: 'none' };
+      yield result(0.01);
+    });
+    const a = new ClaudeAdapter({ ...cfg, credentialEnv: () => gatewayCred, queryFn: fn, network: async () => gatewayNet });
+    const r = await a.start(runSpec('write', { agent: { name: 'coder', model: 'claude-sonnet-5-5', effort: 'high' } })).result;
+    expect(r.status).toBe('completed');
+    expect(seen[0].model).toBe('corp-sonnet');
+    expect(seen[0].env!.ANTHROPIC_BASE_URL).toBe('https://llm-gateway.corp.example');
+    expect(seen[0].env!.ANTHROPIC_AUTH_TOKEN).toBe('gw-token-0123456789');
+    expect(seen[0].env!.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(a.resolveModel('claude-opus-5-5')).toBe('corp-opus');
+    // A Claude sign-in of the runtime's own is still refused.
+    const oauth = recorded(async function* () {
+      yield { ...init, apiKeySource: 'oauth' };
+      yield result(0.01);
+    });
+    const refused = await new ClaudeAdapter({ ...cfg, credentialEnv: () => gatewayCred, queryFn: oauth.fn }).start(runSpec('write')).result;
+    expect(refused.error).toMatch(/different sign-in \(oauth\) instead of the gateway token/);
+  });
+
+  it('Check Setup through a gateway names the gateway: success, a rejected token, a model it does not offer, a refused proxy', async () => {
+    const run = async (msgs: Msg[]) => {
+      const { fn, seen } = recorded(async function* () {
+        for (const m of msgs) yield m;
+      });
+      return { r: await new ClaudeAdapter({ ...cfg, credentialEnv: () => gatewayCred, queryFn: fn, network: async () => gatewayNet }).checkSetup('claude-opus-5-5'), seen };
+    };
+    const ok = await run([{ type: 'assistant', message: { content: [{ type: 'text', text: 'OK' }] } }, result(0, 'OK')]);
+    expect(ok.r).toEqual({ ok: true, kind: 'ok', message: 'Claude is reachable through the gateway llm-gateway.corp.example and the gateway token works.' });
+    expect(ok.seen[0].model).toBe('corp-opus');
+
+    const rejected = await run([{ type: 'assistant', error: 'authentication_failed', message: { content: [] } }, { type: 'result', subtype: 'success', is_error: true, result: 'Invalid bearer token', total_cost_usd: 0 }]);
+    expect(rejected.r.kind).toBe('invalid-key');
+    expect(rejected.r.message).toBe(
+      "The gateway llm-gateway.corp.example rejected the token. Kode-S sent ANTHROPIC_AUTH_TOKEN (sent as a Bearer token) from the Claude Code extension's settings (claudeCode.environmentVariables): check that it is current and is the one your gateway expects.",
+    );
+    expect(rejected.r.message).not.toMatch(/Claude Console/);
+
+    const model = await run([{ type: 'assistant', error: 'model_not_found', message: { content: [] } }, { type: 'result', subtype: 'success', is_error: true, result: 'not found', total_cost_usd: 0 }]);
+    expect(model.r.message).toMatch(/^The gateway llm-gateway\.corp\.example does not offer the model "corp-opus"\./);
+
+    const proxy = await run([{ type: 'result', subtype: 'success', is_error: true, result: "API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy refused the tunnel", total_cost_usd: 0 }]);
+    expect(proxy.r.kind).toBe('network');
+    expect(proxy.r.message).toMatch(/^The gateway llm-gateway\.corp\.example could not be reached: /);
+    expect(proxy.r.message).not.toMatch(/IT department|api\.anthropic\.com/);
+  });
+
   it('a run that fails on the network says so, with the proxy advice', async () => {
     const { fn } = recorded(async function* () {
       yield { type: 'assistant', error: 'unknown', message: { content: [{ type: 'text', text: 'API Error: Connection error.' }] } };

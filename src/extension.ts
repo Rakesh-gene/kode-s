@@ -41,7 +41,7 @@ export interface KodeSApi {
   claudeAdapter: ClaudeAdapter;
   trees: { folders: FoldersTree; agents: AgentsTree; features: FeaturesTree; chats: ChatsTree; requests: RequestsTree };
   decorations: GitDecorations;
-  statusText(): { main: string; bell: string | undefined };
+  statusText(): { main: string; bell: string | undefined; tooltip: string | undefined };
   setAdapter(adapter: AgentAdapter): void;
   /** The proxy the Claude runtime gets, as Check Setup and runs see it. */
   network(): Promise<NetworkSetup>;
@@ -99,20 +99,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   const network = async (fresh = false): Promise<NetworkSetup> => {
     if (fresh || !systemProxy || Date.now() - systemProxy.at > 60_000) systemProxy = { at: Date.now(), value: readSystemProxy() };
     const httpConfig = vscode.workspace.getConfiguration('http');
+    const s = credentials.settings();
+    const gateway = s.provider === 'gateway' ? credentials.env() : undefined;
     const choice = chooseProxy({
       kodeSProxy: config().get<string>('proxy'),
       httpProxy: httpConfig.get<string>('proxy'),
       httpNoProxy: httpConfig.get<string[]>('noProxy'),
       env: process.env,
       system: await systemProxy.value,
+      gatewayEnv: gateway,
+      // A gateway set up for the Claude Code extension: the runtime gets what that extension gives it.
+      sameAsClaudeCode: s.provider === 'gateway' && s.gateway?.source === 'claudeCode',
     });
     redactor.addSecret(proxyPassword(choice.url));
-    const described = describeChoice(choice);
+    const target = credentials.target();
+    const described = `${target.gatewayFrom ? `gateway ${target.host} (from ${target.gatewayFrom})` : target.host}, ${describeChoice(choice)}`;
     if (described !== lastNetwork) {
       lastNetwork = described;
       log.line(`Claude runtime network: ${described}`);
     }
-    return { env: proxyEnv(choice), choice };
+    return { env: proxyEnv(choice), choice, target };
   };
 
   const claudeAdapter = new ClaudeAdapter({
@@ -239,6 +245,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     claudeConfig: (p) => folderClaudeConfig(p),
     saveKodespace: (ks) => kodespace.save(ks),
     knownModels: () => coordinator.knownModelIds(),
+    resolveModel: (m) => coordinator.resolveModel(m),
     log: (l) => log.line(l),
   });
   chatsRef = chats;
@@ -288,9 +295,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   context.subscriptions.push(main, bell);
   let liveCost: { id: string; cost: number } | undefined;
   const updateStatus = async () => {
-    await vscode.commands.executeCommand('setContext', 'kodeS.connected', credentials.isConnected());
-    await vscode.commands.executeCommand('setContext', 'kodeS.hasApiKey', credentials.hasApiKey());
-    if (!credentials.isConnected()) {
+    const connected = credentials.isConnected();
+    // The context keys (welcome views, menus) are set alongside: the status bar does not wait for them.
+    const contextKeys = Promise.all([
+      vscode.commands.executeCommand('setContext', 'kodeS.connected', connected),
+      vscode.commands.executeCommand('setContext', 'kodeS.hasApiKey', credentials.hasApiKey()),
+    ]);
+    if (!connected) {
       main.text = '$(key) Kode-S: not connected';
       main.tooltip = credentials.missingReason();
       main.command = 'kodeS.connect';
@@ -306,7 +317,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
         main.text = '$(beaker) Kode-S';
         main.command = 'workbench.view.extension.kodeS';
       }
-      main.tooltip = 'Kode-S';
+      main.tooltip = `Kode-S · ${credentials.describe()}`;
     }
     main.show();
     const pending = coordinator.pendingRequests().length;
@@ -315,12 +326,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       bell.text = `$(bell) ${pending} request${pending === 1 ? '' : 's'}`;
       bell.show();
     } else bell.hide();
+    await contextKeys;
   };
   void updateStatus();
 
   // ---- events
   context.subscriptions.push(
-    credentials.onDidChange(() => void updateStatus()),
+    credentials.onDidChange(() => {
+      // A gateway lists its own models, so the cached lists are out of date.
+      coordinator.forgetModels();
+      kodespace.forgetModels();
+      void updateStatus();
+    }),
     kodespace.onDidChange(() => {
       setTitle();
       foldersTree.refresh();
@@ -362,7 +379,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
         void updateStatus();
       }).dispose },
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('kodeS')) void updateStatus();
+      if (e.affectsConfiguration('kodeS.provider') || e.affectsConfiguration('kodeS.gateway') || e.affectsConfiguration('claudeCode.environmentVariables')) {
+        coordinator.forgetModels();
+        kodespace.forgetModels();
+      }
+      if (e.affectsConfiguration('kodeS') || e.affectsConfiguration('claudeCode.environmentVariables')) void updateStatus();
       if (e.affectsConfiguration('files.exclude')) foldersTree.refresh();
     }),
   );
@@ -619,13 +640,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     if (ok) await checkSaved(preset, 'Connected.');
     return ok;
   });
-  // Goes straight to the key input (no provider choice) and replaces the saved key.
+  // Goes straight to the key input (no provider choice) and replaces the saved key. With a
+  // company gateway, it replaces the gateway token instead.
   reg('kodeS.updateApiKey', async (preset?: unknown) => {
     const apiKey = (preset as { apiKey?: string } | undefined)?.apiKey;
+    const gateway = !apiKey && credentials.settings().provider === 'gateway';
     let ok = true;
     if (apiKey) await credentials.setApiKey(apiKey);
-    else ok = await credentials.promptApiKey(ui);
-    if (ok) await checkSaved(preset, 'API key updated.');
+    else ok = gateway ? await credentials.promptGatewayToken(ui) : await credentials.promptApiKey(ui);
+    if (ok) await checkSaved(preset, gateway ? 'Gateway token updated.' : 'API key updated.');
     return ok;
   });
   reg('kodeS.changeCredentials', () => vscode.commands.executeCommand('kodeS.connect'));
@@ -911,7 +934,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     claudeAdapter,
     trees: { folders: foldersTree, agents: agentsTree, features: featuresTree, chats: chatsTree, requests: requestsTree },
     decorations,
-    statusText: () => ({ main: main.text, bell: coordinator.pendingRequests().length ? bell.text : undefined }),
+    statusText: () => ({ main: main.text, bell: coordinator.pendingRequests().length ? bell.text : undefined, tooltip: typeof main.tooltip === 'string' ? main.tooltip : undefined }),
     setAdapter: (a) => coordinator.setAdapter(a),
     network: () => network(true),
     downloadRuntime: (o) => ensureRuntime({ ...o, registry: config().get<string>('runtimeRegistry')?.trim() || undefined }),

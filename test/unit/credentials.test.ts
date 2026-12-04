@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { childEnv, keyInputMessage, looksLikeAnthropicKey, normalizeKey } from '../../src/core/credentials';
+import { childEnv, credentialEnv, gatewayCredentialEnv, keyInputMessage, keySourceAllowed, looksLikeAnthropicKey, mapModel, normalizeKey, parseEnvironmentVariables } from '../../src/core/credentials';
 
 const KEY = 'sk-ant-api03-' + 'Ab9_-'.repeat(18) + 'AA';
 
@@ -67,5 +67,74 @@ describe('the runtime environment', () => {
     expect(env.HTTP_PROXY).toBe('http://chosen.example:8080');
     expect(env.NO_PROXY).toBe('corp.example');
     expect(env.ANTHROPIC_API_KEY).toBe('sk-ant-api03-x');
+  });
+});
+
+describe('a company gateway', () => {
+  const vars = {
+    ANTHROPIC_BASE_URL: 'https://llm-gateway.corp.example/anthropic',
+    ANTHROPIC_AUTH_TOKEN: 'gw-token-0123456789',
+    ANTHROPIC_DEFAULT_OPUS_MODEL: 'corp-opus',
+    ANTHROPIC_DEFAULT_SONNET_MODEL: 'corp-sonnet',
+    HTTPS_PROXY: 'http://zscaler.corp.example:9000',
+    NO_PROXY: 'llm-gateway.corp.example',
+  };
+
+  it("reads the Claude Code extension's variables as it writes them, or as a plain object", () => {
+    expect(
+      parseEnvironmentVariables([
+        { name: 'ANTHROPIC_BASE_URL', value: 'https://gw.example' },
+        { name: 'ANTHROPIC_AUTH_TOKEN', value: 't' },
+        { name: 'BAD NAME', value: 'x' },
+        { value: 'no name' },
+        'junk',
+      ]),
+    ).toEqual({ ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_AUTH_TOKEN: 't' });
+    expect(parseEnvironmentVariables({ ANTHROPIC_BASE_URL: 'https://gw.example', MAX: 5 })).toEqual({ ANTHROPIC_BASE_URL: 'https://gw.example', MAX: '5' });
+    expect(parseEnvironmentVariables(undefined)).toEqual({});
+  });
+
+  it('gives the runtime the gateway variables, without background calls to Anthropic or a Claude sign-in', () => {
+    const r = gatewayCredentialEnv({ source: 'claudeCode', env: { ...vars, CLAUDE_CODE_OAUTH_TOKEN: 'subscription', CLAUDE_CONFIG_DIR: '/other' } });
+    expect(r.env).toEqual({ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ...vars });
+    expect(credentialEnv({ provider: 'gateway', gateway: { source: 'claudeCode', env: vars } }, 'ignored-api-key').env?.ANTHROPIC_API_KEY).toBeUndefined();
+  });
+
+  it('says what is missing, and where', () => {
+    expect(gatewayCredentialEnv(undefined).missing).toMatch(/Connect to Claude.*Company gateway/);
+    expect(gatewayCredentialEnv({ source: 'claudeCode', env: { ANTHROPIC_AUTH_TOKEN: 't' } }).missing).toBe(
+      "The gateway address (ANTHROPIC_BASE_URL) is missing from the Claude Code extension's settings (claudeCode.environmentVariables).",
+    );
+    expect(gatewayCredentialEnv({ source: 'kodeS', env: { ANTHROPIC_BASE_URL: 'ftp://gw', ANTHROPIC_AUTH_TOKEN: 't' } }).missing).toMatch(/not an http\(s\) address/);
+    expect(gatewayCredentialEnv({ source: 'kodeS', env: { ANTHROPIC_BASE_URL: 'https://gw.example' } }).missing).toMatch(/no gateway token \(ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY\) in Kode-S's gateway settings/);
+  });
+
+  it("asks for the gateway's model of the same family, and leaves other models alone", () => {
+    expect(mapModel('claude-opus-5-5', vars)).toBe('corp-opus');
+    expect(mapModel('claude-3-5-sonnet-20241022', vars)).toBe('corp-sonnet');
+    expect(mapModel('sonnet', vars)).toBe('corp-sonnet');
+    expect(mapModel('claude-haiku-5-5', vars)).toBe('claude-haiku-5-5'); // no haiku mapping
+    expect(mapModel('corp-special-opus', vars)).toBe('corp-special-opus');
+    expect(mapModel('claude-opus-5-5', undefined)).toBe('claude-opus-5-5');
+  });
+
+  it("accepts the gateway token's sign-in, but no Claude sign-in of the runtime's own", () => {
+    expect(keySourceAllowed({ ANTHROPIC_AUTH_TOKEN: 't' }, 'none')).toBe(true);
+    expect(keySourceAllowed({ ANTHROPIC_AUTH_TOKEN: 't' }, 'oauth')).toBe(false);
+    expect(keySourceAllowed({ ANTHROPIC_AUTH_TOKEN: 't' }, '/login managed key')).toBe(false);
+    expect(keySourceAllowed({ ANTHROPIC_API_KEY: 'k' }, 'ANTHROPIC_API_KEY')).toBe(true);
+    expect(keySourceAllowed({ ANTHROPIC_API_KEY: 'k' }, 'none')).toBe(false);
+    expect(keySourceAllowed({ ANTHROPIC_API_KEY: 'k' }, undefined)).toBe(true);
+  });
+
+  it("uses the gateway's own proxy over Kode-S's choice, and drops inherited proxy variables of any case", () => {
+    const base = { PATH: '/bin', https_proxy: 'http://inherited:1', no_proxy: 'inherited.example' };
+    const env = childEnv(base, vars, { HTTPS_PROXY: 'http://kode-s-choice:2', HTTP_PROXY: 'http://kode-s-choice:2', NO_PROXY: 'x.example' });
+    expect(env.HTTPS_PROXY).toBe('http://zscaler.corp.example:9000');
+    expect(env.HTTP_PROXY).toBeUndefined();
+    expect(env.NO_PROXY).toBe('llm-gateway.corp.example');
+    expect(env.https_proxy).toBeUndefined();
+    expect(env.no_proxy).toBeUndefined();
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe('gw-token-0123456789');
   });
 });

@@ -31,7 +31,7 @@ For questions about your code and small changes, **Ask Kode-S** opens a chat ins
 ## Requirements
 
 - VS Code 1.140 or later, in a trusted workspace.
-- An **Anthropic API key** from the [Claude Console](https://platform.claude.com/). Usage is billed to your own account. Amazon Bedrock, Google Vertex AI and Microsoft Foundry can be chosen instead; they are in preview and not yet verified.
+- An **Anthropic API key** from the [Claude Console](https://platform.claude.com/). Usage is billed to your own account. Or your **company's LLM gateway** (`ANTHROPIC_BASE_URL`), for example the one the Claude Code extension is set up with. Amazon Bedrock, Google Vertex AI and Microsoft Foundry can be chosen too; they are in preview and not yet verified.
 - Internet access to `registry.npmjs.org` **once**: the first time Kode-S needs Claude, it downloads Anthropic's Claude runtime (about 150 MB) and checks it against the hash Kode-S was built with. Behind a firewall that blocks it, see [Behind a corporate proxy or firewall](#behind-a-corporate-proxy-or-firewall). You don't need to install the `claude` CLI otherwise.
 - For proof, in each folder, a test command that writes a report: Vitest/Jest JSON, Playwright JSON, JUnit XML, TRX, Mocha, RSpec or Dart JSON. Folder setup suggests one from your project files (npm, .NET, Python, Java, Go, Rust, Ruby, PHP, C/C++, Swift, Dart, Elixir) and explains what's missing. Without these commands you can still have a feature implemented [without proof](#without-proof).
 - Git is optional. It is used for the change markers and **Open Changes** in the Folders view.
@@ -39,7 +39,7 @@ For questions about your code and small changes, **Ask Kode-S** opens a chat ins
 ## Get started
 
 1. Install Kode-S from the Marketplace.
-2. Run **Kode-S: Connect to Claude** and paste your API key. It is stored only in VS Code secret storage. Kode-S checks it with one small call (and downloads the runtime the first time). To replace the key later, run **Kode-S: Update API Key**, or use the links under **Provider** in Settings (Extensions › Kode-S) or the Folders view's **…** menu.
+2. Run **Kode-S: Connect to Claude** and paste your API key. It is stored only in VS Code secret storage. Kode-S checks it with one small call (and downloads the runtime the first time). To replace the key later, run **Kode-S: Update API Key**, or use the links under **Provider** in Settings (Extensions › Kode-S) or the Folders view's **…** menu. If your company sends Claude traffic through a gateway, choose **Company gateway** instead (see below).
 3. Run **Kode-S: Create Kodespace** and choose the folders a feature may touch. **Add Folder** adds any other local folder. Kodespaces are saved by name: **Open Kodespace** lists them in any window.
 4. Expand each folder in the **Folders** view and click **Set up commands…** to review its build and test commands. **Try commands** runs them once so you can see they work.
 5. Run **Kode-S: New Feature** and describe what you want. Answer Claude's questions, review the spec sheet, click **Approve spec**, then **Implement**.
@@ -82,7 +82,9 @@ When a folder has no build or test commands yet, or you just want the code writt
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `kodeS.provider` | `anthropic` | Where Kode-S reaches Claude: `anthropic`, `bedrock`, `vertex` or `foundry` (the last three in preview) |
+| `kodeS.provider` | `anthropic` | Where Kode-S reaches Claude: `anthropic`, `gateway`, `bedrock`, `vertex` or `foundry` (the last three in preview) |
+| `kodeS.gateway.source` | `claudeCode` | For a gateway: the Claude Code extension's `claudeCode.environmentVariables`, or `kodeS` (the settings below) |
+| `kodeS.gateway.url`, `kodeS.gateway.auth`, `kodeS.gateway.environmentVariables` | empty, `bearer`, none | A gateway entered in Kode-S: its address, how it takes the token (the token itself is in secret storage), and extra variables such as the gateway's model names |
 | `kodeS.bedrock.region`, `kodeS.vertex.projectId`, `kodeS.vertex.region`, `kodeS.foundry.resource` | empty | Cloud provider details (set by **Connect to Claude**) |
 | `kodeS.defaultModel` | `claude-opus-5-5` | Model given to newly created agents |
 | `kodeS.defaultEffort` | `high` | Effort given to newly created agents |
@@ -95,6 +97,15 @@ When a folder has no build or test commands yet, or you just want the code writt
 | `kodeS.runtimeRegistry` | empty | An npm registry mirror to download the runtime from instead of registry.npmjs.org |
 
 The API key is not a setting: it stays in secret storage. The **Provider** setting links to **Update API key**, **Change credentials**, **Remove API key** and **Check setup**.
+
+## Company gateway
+
+If your company sends all Claude traffic through its own gateway (`ANTHROPIC_BASE_URL`), run **Kode-S: Connect to Claude** and choose **Company gateway**:
+
+- **Use the Claude Code extension's settings**: Kode-S gives its Claude runtime exactly what the Claude Code extension gives it, from `claudeCode.environmentVariables`: the gateway address, the gateway token (`ANTHROPIC_AUTH_TOKEN`, sent as a Bearer token), the gateway's model names (`ANTHROPIC_DEFAULT_OPUS_MODEL` and the others), extra headers, and the proxy settings (`HTTPS_PROXY`, `NO_PROXY`). They are read each time, so a new token there applies to Kode-S too, and Kode-S keeps no copy.
+- **Enter the gateway address and token**: for gateways not set up in the Claude Code extension. The token is kept in VS Code secret storage; choose whether it is sent as `Authorization: Bearer` or `x-api-key`. Put the gateway's model names and any other variables in `kodeS.gateway.environmentVariables`.
+
+Agents set to a Claude Opus, Sonnet or Haiku model use the gateway's model of the same family. Kode-S turns off the runtime's optional background requests to Anthropic, so nothing bypasses the gateway. **Check Setup** names the gateway in its messages; **Update API Key** replaces the gateway token (or says where to change it).
 
 ## Behind a corporate proxy or firewall
 
