@@ -120,6 +120,13 @@ Commands: `npm test` (unit), `npm run test:integration` (VS Code host), `npm run
   - Integration test with the **real runtime** against a local fake gateway (Anthropic Messages API, streamed): Connect › Company gateway › Claude Code settings, Check Setup passes, every request carries `Authorization: Bearer <token>` and no `x-api-key`, the gateway's path prefix is kept, `claude-haiku-5-5` is sent as `corp-haiku`, the token is never logged, and a wrong token gives the gateway message.
   - The status bar text was set only after two `setContext` calls, so the activation test could see it empty (seen once). It is now set first.
   - 231 unit + 51 integration tests green.
+- 2026-12-04: 0.2.10 (tag v0.2.10). From user feedback that the chat did not feel like Claude or Copilot:
+  - **Transcript** (`src/ui/chatView.ts`, shared by Ask Kode-S and the feature chat): one block per answer (avatar, label, time; Copy answer and cost under it), markdown, code blocks with highlighting, language and Copy, tool steps folded into one summary line per run of steps (spinner and current step while running; each step opens to its output), live answers rendered as markdown with a cursor, *Thinking* before the first words, commands marked passed or failed.
+  - **Markdown and highlighting** in `src/ui/webviewMarkdown.ts`: pure functions in page script (blocks, inline tokens, `[class, text]` tokens for about 20 languages), unit-tested in Node (`test/unit/markdown.test.ts`). Pages build elements from text nodes; no `innerHTML`, no third-party script. New page messages `copy` (host clipboard) and `openUrl` (http/https only).
+  - **Ask Kode-S page:** slim header (title, access, cost bar, budget, Turn into feature); a growing message box with the agent, model, reasoning, folder, Commands and Edits as chips and a round Send/Stop; example questions; ↑ for the last message, Esc to stop, Jump to latest.
+  - **Naming:** chats answer as **Kode-S** (the user's request); the feature workflow texts still say Claude plans and implements.
+  - Checked in headless Chromium (Playwright's chrome-headless-shell) with VS Code dark and light colours and VS Code's default webview styles: fixed a near-invisible Stop button, a spinner that kept running once text streamed, and code-block text taking VS Code's preformatted colour. Found by a unit test: tables with `:-:` alignment were not read.
+  - 238 unit + 51 integration tests green.
 
 ## Notes
 

@@ -263,7 +263,7 @@ describe('chats', () => {
     expect(h.adapter.runs).toHaveLength(2);
     expect((await h.chats.get(chat.id))!.sessionId).toBe('session-0');
     const t = await kinds(h.chats, chat.id);
-    expect(t).toContain("error:Claude could not answer with claude-sonnet-5-5 at medium effort: model not available for this key. The conversation is kept: choose another model or effort (or the agent's) and send again.");
+    expect(t).toContain("error:Kode-S could not answer with claude-sonnet-5-5 at medium effort: model not available for this key. The conversation is kept: choose another model or effort (or the agent's) and send again.");
     expect(t.some((x) => x.includes('could not be continued'))).toBe(false);
     // Trying the same choice again fails the same way, and still keeps the session.
     await h.chats.send(chat.id, 'Third');

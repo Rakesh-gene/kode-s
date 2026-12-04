@@ -300,7 +300,7 @@ export class ChatService {
         this.entry(
           id,
           'error',
-          `Claude could not answer with ${model} at ${effort} effort: ${this.d.redactor.redact(result.error ?? 'unknown error')}. The conversation is kept: choose another model or effort (or the agent's) and send again.`,
+          `Kode-S could not answer with ${model} at ${effort} effort: ${this.d.redactor.redact(result.error ?? 'unknown error')}. The conversation is kept: choose another model or effort (or the agent's) and send again.`,
         );
       } else if (failedAtStart) {
         // The session is gone (for example after a long break): start a new one from the transcript.
@@ -433,7 +433,7 @@ export class ChatService {
     this.entry(chat.id, 'cost', `$${result.costUsd.toFixed(4)}${result.usage ? ` · ${describeUsage(result.usage)}` : ''}${result.status === 'completed' ? '' : ` · ${record.status}`}`, label);
     if (result.status === 'budget') this.entry(chat.id, 'error', `This answer reached the chat's budget. Raise the budget to continue.`, label);
     else if (record.status === 'cancelled') this.entry(chat.id, 'status', 'Stopped.', label);
-    else if (result.status === 'failed' && (result.finalMessage || !o.resumeSessionId)) this.entry(chat.id, 'error', `Claude could not answer: ${this.d.redactor.redact(result.error ?? 'unknown error')}`, label);
+    else if (result.status === 'failed' && (result.finalMessage || !o.resumeSessionId)) this.entry(chat.id, 'error', `Kode-S could not answer: ${this.d.redactor.redact(result.error ?? 'unknown error')}`, label);
     return result;
   }
 

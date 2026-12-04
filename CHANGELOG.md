@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.10
+
+- **A richer chat.** Ask Kode-S and the feature chat now look and feel like a modern AI chat:
+  - Claude's answers are formatted: headings, bold and italic, lists (nested, with code inside items), tables, quotes and links. Code blocks have syntax highlighting in your theme's colours, the language and a **Copy** button.
+  - Each answer is one block with Claude, the agent or task, and the time; **Copy answer** and the cost appear under it.
+  - Tool steps are folded into one line ("Read 3 files, searched 2 times, ran 1 command"), with a spinner and the current step while Claude works. Open it for each step, with links to the files and the commands' output.
+  - Answers render as they stream, with a cursor; *Thinking* shows before the first words.
+  - Ask Kode-S has a new message box that grows as you type, with the agent, model, reasoning, working folder, Commands and Edits as chips under it and a round Send/Stop button. ↑ brings back your last message, Esc stops an answer, and a new chat offers example questions. A **Jump to latest** button appears when you scroll up.
+  - File references in code spans and links open in the editor too, and web links open in the browser.
+  - Answers in the chats are signed **Kode-S**, not Claude.
+
 ## 0.2.9
 
 - **Company gateway.** **Connect to Claude › Company gateway** sends every Claude call through your company's LLM gateway (`ANTHROPIC_BASE_URL`):

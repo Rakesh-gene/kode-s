@@ -3,7 +3,7 @@ import type { Decision } from '../core/agent';
 import type { ActivityEntry, Coordinator } from '../core/coordinator';
 import type { Feature, Kodespace } from '../core/types';
 import { ACTIVE_STATUSES } from '../core/types';
-import { PANEL_CSS, requestView, TRANSCRIPT_JS, validDecision } from './chatView';
+import { handleCommon, PANEL_CSS, requestView, TRANSCRIPT_JS, validCommon, validDecision, type CommonMsg } from './chatView';
 import { STATUS_TEXT, progressText } from './trees';
 import { csp, nonce } from './ui';
 
@@ -31,7 +31,8 @@ type InMsg =
   | { type: 'decide'; requestId: string; decision: Decision }
   | { type: 'previewDiff'; requestId: string }
   | { type: 'setAgent'; taskId: string; agent: string }
-  | { type: 'openReport'; path: string };
+  | { type: 'openReport'; path: string }
+  | CommonMsg;
 
 const str = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max;
 
@@ -69,6 +70,9 @@ function validate(m: unknown): InMsg | undefined {
       return str(o.taskId, 100) && str(o.agent, 100) ? { type: 'setAgent', taskId: o.taskId, agent: o.agent } : undefined;
     case 'openReport':
       return str(o.path, 2000) ? { type: 'openReport', path: o.path } : undefined;
+    case 'copy':
+    case 'openUrl':
+      return validCommon(o);
     default:
       return undefined;
   }
@@ -286,6 +290,10 @@ export class FeaturePanel {
         await this.sendActivity();
         return;
       }
+      if (m.type === 'copy' || m.type === 'openUrl') {
+        await handleCommon(m);
+        return;
+      }
       if (!this.featureId) {
         if (m.type !== 'send' || !m.text.trim()) return;
         const id = await a.create(m.text, m.budgetUsd, { withoutProof: m.withoutProof });
@@ -410,6 +418,7 @@ ${PANEL_CSS}
   let state = null; let entries = []; let live = ''; let liveLabel = '';
   const SCOPE = 'task';
 ${TRANSCRIPT_JS}
+  const T = Transcript($('chat'), $('live'));
 
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => showTab(t.dataset.tab)));
   function showTab(name) {
@@ -509,7 +518,8 @@ ${TRANSCRIPT_JS}
 
   // ---- chat transcript
   function renderChat() {
-    const chat = $('chat'); chat.textContent = '';
+    T.clear();
+    const chat = $('chat');
     if (state && state.draft) {
       const noProof = $('noProof').checked;
       const notSetUp = state.notSetUp || [];
@@ -532,14 +542,11 @@ ${TRANSCRIPT_JS}
           : null));
       return;
     }
-    for (const e of entries) { const n = entryNode(e); if (n) chat.append(n); }
+    for (const e of entries) T.add(e);
     renderLive();
     scrollDown(false);
   }
-  function renderLive() {
-    const l = $('live'); l.textContent = '';
-    if (live && state && state.busy) l.append(el('div', { class: 'msg claude' }, el('div', { class: 'bubble' }, el('div', { class: 'who' }, 'Claude' + (liveLabel ? ' · ' + liveLabel : '') + ' · typing…'), live.slice(-3000))));
-  }
+  function renderLive() { T.live(state && state.busy ? live : '', liveLabel); }
   function addEntry(e) {
     if (e.partial) {
       if (e.kind === 'text') { live += e.text; liveLabel = e.label || ''; renderLive(); scrollDown(false); }
@@ -547,13 +554,14 @@ ${TRANSCRIPT_JS}
     }
     if (e.kind === 'text') live = '';
     entries.push(e); if (entries.length > 3000) entries = entries.slice(-3000);
-    const n = entryNode(e); if (n) $('chat').append(n);
+    T.add(e);
     renderLive();
     scrollDown(false);
   }
   let follow = true;
   $('main').addEventListener('scroll', () => { const m = $('main'); follow = m.scrollTop + m.clientHeight >= m.scrollHeight - 40; });
-  function scrollDown(force) { if (force || follow) { const m = $('main'); m.scrollTop = m.scrollHeight; } }
+  // After the page has laid out what was just added (the live answer is drawn on the next frame).
+  function scrollDown(force) { requestAnimationFrame(() => { if (force || follow) { const m = $('main'); m.scrollTop = m.scrollHeight; } }); }
 
   // ---- requests (questions and permissions) answered inline
   function renderPending() {
@@ -712,6 +720,7 @@ ${TRANSCRIPT_JS}
     if (m.type === 'state') {
       const wasDraft = state && state.draft;
       state = m;
+      T.setRunning(state.busy, (state.requests || []).length > 0);
       renderHeader(); renderComposer(); renderPending(); renderNext(); renderSpec(); renderResult();
       if (wasDraft !== state.draft || !state.busy) renderChat();
     }

@@ -167,6 +167,7 @@ Each kodespace has its own directory under `context.globalStorageUri`, outside t
 
 - `capabilities.untrustedWorkspaces: { supported: false }`: Kode-S runs commands and an agent, so it needs a trusted workspace.
 - Webviews use a strict Content Security Policy, load no remote content, and talk to the host only through validated `postMessage` messages.
+- The chat pages render Claude's markdown and highlight code with their own small parser and tokenizer (`src/ui/webviewMarkdown.ts`, pure functions unit-tested in Node), building elements from text nodes: no `innerHTML`, no third-party script. Web links open only through the host (`openUrl`, http and https only), file references only inside kodespace folders (`openFile`), and Copy goes through the host clipboard (`copy`).
 - A decision is accepted only for a request that is still pending, and only once.
 - The API key and secret answers are never logged, stored in files or shown in webviews. Activity text is redacted of the active key, of values from secret-looking environment variables, and of common token formats.
 - Kode-S storage is denied to the agent through deny rules.

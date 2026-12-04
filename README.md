@@ -51,8 +51,10 @@ For questions and small changes, use **Ask Kode-S** instead (see below).
 
 Not everything is a feature. **Ask Kode-S** (`+` in the **Chats** view) opens a chat about your kodespace folders: how sign-in works across the API and the web app, where the order total is calculated, what a change would involve, or a review of a file. There is no spec, approval or proof. **Ask Kode-S About This** on a folder or file in the Folders view, and **Ask Kode-S About Selection** in the editor, start a chat about it.
 
-- Claude reads only, unless you tick **Allow commands** (your declared commands run; anything else asks) or **Allow edits** (every edit asks, with a diff).
-- File references in answers, such as `src/cart.ts:12`, open the file at that line.
+- Kode-S answers (running on Claude) and only reads, unless you turn on **Commands** (your declared commands run; anything else asks) or **Edits** (every edit asks, with a diff), under the message box.
+- Answers are formatted as they are written: headings, lists, tables, and code with syntax highlighting and a **Copy** button. File references, such as `src/cart.ts:12`, open the file at that line.
+- What Kode-S looked at is folded into one line per step of work ("Read 3 files, searched 2 times"); open it to see each file, search and command, with its output.
+- The agent, model, reasoning effort and working folder are chosen under the message box. Enter sends, Shift+Enter adds a line, ↑ brings back your last message, and Esc stops an answer.
 - Follow-up messages continue the conversation. Chats are saved with the kodespace and listed in the Chats view.
 - When the answer turns into real work, **Turn into feature…** starts New Feature from the chat, to plan, approve, implement and prove it.
 

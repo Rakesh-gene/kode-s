@@ -7,7 +7,7 @@ import type { ActivityEntry } from '../core/coordinator';
 import type { RequestBroker } from '../core/requests';
 import { EFFORTS, type Effort, type Kodespace } from '../core/types';
 import { describeAccess } from '../core/prompts';
-import { PANEL_CSS, requestView, TRANSCRIPT_JS, validDecision } from './chatView';
+import { handleCommon, PANEL_CSS, requestView, TRANSCRIPT_JS, validCommon, validDecision, type CommonMsg } from './chatView';
 import { recordTraffic } from './featurePanel';
 import type { ModelChoice } from './kodespaceService';
 import { csp, nonce } from './ui';
@@ -20,7 +20,8 @@ type InMsg =
   | { type: 'decide'; requestId: string; decision: Decision }
   | { type: 'previewDiff'; requestId: string }
   | { type: 'openFile'; path: string; line?: number }
-  | { type: 'settings'; agent?: string; model?: string; effort?: Effort | ''; focus?: string; commands?: boolean; edits?: boolean; budgetUsd?: number };
+  | { type: 'settings'; agent?: string; model?: string; effort?: Effort | ''; focus?: string; commands?: boolean; edits?: boolean; budgetUsd?: number }
+  | CommonMsg;
 
 const str = (v: unknown, max: number): v is string => typeof v === 'string' && v.length <= max;
 
@@ -58,6 +59,9 @@ function validate(m: unknown): InMsg | undefined {
       if (o.budgetUsd !== undefined) { const b = Number(o.budgetUsd); if (!(b > 0 && b < 100000)) return undefined; out.budgetUsd = b; }
       return out;
     }
+    case 'copy':
+    case 'openUrl':
+      return validCommon(o);
     default:
       return undefined;
   }
@@ -291,6 +295,11 @@ export class ChatPanel {
         case 'toFeature':
           if (this.chatId) this.deps.toFeature(await featureDescription(this.deps.chats, this.chatId));
           break;
+        case 'copy':
+        case 'openUrl':
+          // Nothing in the chat changes, so the page is not refreshed.
+          await handleCommon(m);
+          return;
       }
     } catch (err) {
       this.deps.onError((err as Error).message);
@@ -397,33 +406,72 @@ export function chatHtml(webview: vscode.Webview, n: string): string {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style nonce="${n}">
 ${PANEL_CSS}
-  .controls { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin: 6px 0 8px; font-size: .92em; }
-  .w12 { width: 12em; } [hidden] { display: none !important; }
-  .controls label { display: inline-flex; gap: 4px; align-items: center; }
-  .note { font-size: .88em; color: var(--vscode-editorWarning-foreground); margin-bottom: 6px; }
-  .examples li { margin: 2px 0; }
+  header { padding: 8px 16px; }
+  .titlebar { display: flex; align-items: center; gap: 10px; max-width: 920px; margin: 0 auto; }
+  .titles { min-width: 0; }
+  .titlebar h1 { margin: 0; font-size: 1.1em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta { display: flex; align-items: center; gap: 8px; font-size: .85em; opacity: .8; }
+  .costbar { display: inline-block; width: 60px; height: 4px; border-radius: 2px; background: var(--vscode-panel-border); overflow: hidden; }
+  .costbar i { display: block; height: 100%; width: 0; background: var(--vscode-progressBar-background, var(--vscode-focusBorder)); }
+  .costbar.high i { background: var(--vscode-editorWarning-foreground); }
+  .budget { font-size: .85em; opacity: .85; white-space: nowrap; } .budget input { width: 4.5em; padding: 2px 4px; }
+  .note { max-width: 920px; margin: 4px auto 0; font-size: .88em; color: var(--vscode-editorWarning-foreground); }
+  .note:empty { display: none; }
+  footer { position: relative; border-top: none; padding: 6px 16px 10px; }
+  .composer { max-width: 920px; margin: 0 auto; border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 10px; background: var(--vscode-input-background); padding: 6px 8px 6px 12px; }
+  .composer:focus-within { border-color: var(--vscode-focusBorder); }
+  .composer textarea { display: block; width: 100%; border: none; background: transparent; resize: none; min-height: 1.6em; max-height: 16em; padding: 4px 0; outline: none; line-height: 1.5; }
+  .composer textarea:focus-visible { outline: none; }
+  .bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+  .chip, .toggle { display: inline-flex; align-items: center; gap: 4px; border-radius: 12px; border: 1px solid var(--vscode-panel-border); font-size: .82em; white-space: nowrap; }
+  .chip { padding: 0 2px 0 8px; } .chip:hover, .toggle:hover { background: var(--vscode-list-hoverBackground); }
+  .chip-k { opacity: .65; }
+  .chip select, .chip input { border: none; background: transparent; color: inherit; padding: 3px 2px; font-size: 1em; max-width: 15em; }
+  .chip select option { background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); }
+  .toggle { padding: 2px 8px; cursor: pointer; } .toggle input { margin: 0; }
+  .toggle.on { border-color: var(--vscode-focusBorder); }
+  .round { width: 28px; height: 28px; border-radius: 50%; padding: 0; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+  .round.stop .ico { width: 12px; height: 12px; vertical-align: 0; }
+  .hint { max-width: 920px; margin: 5px auto 0; font-size: .78em; opacity: .55; text-align: center; }
+  .jump { position: absolute; top: -38px; left: 50%; transform: translateX(-50%); border-radius: 14px; padding: 4px 12px; display: inline-flex; align-items: center; gap: 4px; font-size: .85em; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0,0,0,.3)); }
+  .hero { text-align: center; margin: 48px auto 24px; max-width: 600px; }
+  .hero-icon { width: 44px; height: 44px; margin: 0 auto 10px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+  .hero-icon .ico { width: 22px; height: 22px; vertical-align: 0; }
+  .hero h2 { font-size: 1.3em; margin: 0 0 6px; }
+  .suggestions { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin: 20px 0 16px; text-align: left; }
+  .suggestion { background: var(--vscode-editorWidget-background); color: var(--vscode-foreground); border: 1px solid var(--vscode-panel-border); border-radius: 8px; padding: 10px 12px; text-align: left; line-height: 1.4; }
+  .suggestion:hover { background: var(--vscode-list-hoverBackground); border-color: var(--vscode-focusBorder); }
+  .small { font-size: .85em; }
 </style></head>
 <body>
 <header>
-  <h1 id="title">Ask Kode-S</h1>
-  <div class="meta" id="meta"></div>
-  <div class="controls">
-    <label title="The agent that answers">Agent <select id="agent"></select></label>
-    <label title="The model that answers in this chat">Model <select id="model"></select><input id="modelText" class="w12" type="text" hidden title="The runtime did not list its models: type a model ID, or leave it empty for the agent's"></label>
-    <label title="How much the model thinks before answering. Higher is slower and costs more.">Reasoning <select id="effort"></select></label>
-    <label title="The folder Claude works in: its CLAUDE.md is loaded and its declared commands may run. All folders are readable.">Working folder <select id="focus"></select></label>
-    <label title="Claude may run commands. The working folder's declared commands run without asking; anything else asks you."><input type="checkbox" id="commands"> Allow commands</label>
-    <label title="Claude may edit files in the kodespace folders. You approve every edit, with a diff."><input type="checkbox" id="edits"> Allow edits (you approve each)</label>
-    <label>Budget $ <input id="budget" class="w6" type="number" min="0.5" step="0.5"></label>
-    <span class="row flat right"><button id="toFeature" class="secondary" title="Start a feature from this chat: plan, approve, implement and prove it">Turn into feature…</button><button id="stop" class="secondary" hidden>Stop</button></span>
+  <div class="titlebar">
+    <span class="avatar" id="logo"></span>
+    <div class="titles"><h1 id="title">Ask Kode-S</h1><div class="meta" id="meta"></div></div>
+    <span class="spacer"></span>
+    <label class="budget" title="This chat's budget, in US dollars. A chat stops when it is spent; raise it here to continue.">Budget $ <input id="budget" class="w6" type="number" min="0.5" step="0.5"></label>
+    <button id="toFeature" class="secondary" title="Start a feature from this chat: plan, approve, implement and prove it">Turn into feature…</button>
   </div>
   <div class="note" id="note"></div>
-  <div class="row flat"><label class="muted right"><input type="checkbox" id="showSteps"> Tool steps</label></div>
 </header>
 <main id="main"><div id="chat"></div><div id="live"></div><div id="pending"></div></main>
 <footer>
-  <textarea id="input" placeholder="Ask about your folders: how something works, where it is, what a change would involve…"></textarea>
-  <div class="row"><span class="hint" id="hint">Enter to send · Shift+Enter for a new line</span><button id="sendBtn">Send</button></div>
+  <button id="jump" class="jump secondary" hidden>Jump to latest</button>
+  <div class="composer">
+    <textarea id="input" rows="1" placeholder="Ask about your folders: how something works, where it is, what a change would involve…"></textarea>
+    <div class="bar">
+      <label class="chip" title="The agent that answers"><span class="chip-k">Agent</span><select id="agent"></select></label>
+      <label class="chip" title="The model that answers in this chat"><span class="chip-k">Model</span><select id="model"></select><input id="modelText" class="w12" type="text" hidden title="The runtime did not list its models: type a model ID, or leave it empty for the agent's"></label>
+      <label class="chip" title="How much the model thinks before answering. Higher is slower and costs more."><span class="chip-k">Reasoning</span><select id="effort"></select></label>
+      <label class="chip" title="The folder Kode-S works in: its CLAUDE.md is loaded and its declared commands may run. All folders are readable."><span class="chip-k">Folder</span><select id="focus"></select></label>
+      <label class="toggle" id="commandsBox" title="Kode-S may run commands. The working folder's declared commands run without asking; anything else asks you."><input type="checkbox" id="commands"> Commands</label>
+      <label class="toggle" id="editsBox" title="Kode-S may edit files in the kodespace folders. You approve every edit, with a diff."><input type="checkbox" id="edits"> Edits</label>
+      <span class="spacer"></span>
+      <button id="stop" class="round stop" hidden title="Stop the answer (Esc)" aria-label="Stop the answer"></button>
+      <button id="sendBtn" class="round" title="Send (Enter)" aria-label="Send"></button>
+    </div>
+  </div>
+  <div class="hint" id="hint">Enter to send · Shift+Enter for a new line</div>
 </footer>
 <script nonce="${n}">
 (function () {
@@ -431,20 +479,35 @@ ${PANEL_CSS}
   let state = null; let entries = []; let live = ''; let liveLabel = ''; let prefilled = false;
   const SCOPE = 'chat';
 ${TRANSCRIPT_JS}
+  const T = Transcript($('chat'), $('live'));
+  $('logo').append(icon('sparkle'));
+  $('sendBtn').append(icon('send'));
+  $('stop').append(icon('stop'));
+  $('jump').prepend(icon('down'));
 
   // ---- composer
+  const input = $('input');
+  function autosize() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 280) + 'px'; }
   function submit() {
     if (!state || state.busy) return;
-    const text = $('input').value;
+    const text = input.value;
     if (!text.trim()) return;
     send('send', { text });
-    $('input').value = '';
+    input.value = ''; autosize();
   }
   $('sendBtn').addEventListener('click', submit);
-  $('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
+  input.addEventListener('input', autosize);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+    else if (e.key === 'ArrowUp' && !input.value) {
+      // The last message again, to edit and resend.
+      const lastUser = [...entries].reverse().find((x) => x.kind === 'user');
+      if (lastUser) { e.preventDefault(); input.value = lastUser.text; autosize(); }
+    }
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state && state.busy) send('stop'); });
   $('stop').addEventListener('click', () => send('stop'));
   $('toFeature').addEventListener('click', () => send('toFeature'));
-  $('showSteps').addEventListener('change', renderChat);
   $('agent').addEventListener('change', () => send('settings', { agent: $('agent').value }));
   $('model').addEventListener('change', () => send('settings', { model: $('model').value }));
   $('modelText').addEventListener('change', () => send('settings', { model: $('modelText').value.trim() }));
@@ -477,7 +540,10 @@ ${TRANSCRIPT_JS}
   function renderHeader() {
     const c = state.chat;
     $('title').textContent = state.draft ? 'Ask Kode-S' : c.title;
-    $('meta').textContent = (state.busy ? 'Claude is answering · ' : '') + 'May ' + state.accessText + ' · cost ' + money(c.costUsd) + ' of ' + money(c.budgetUsd);
+    const pct = c.budgetUsd > 0 ? Math.min(100, (c.costUsd / c.budgetUsd) * 100) : 0;
+    const bar = el('span', { class: 'costbar' + (pct >= 80 ? ' high' : ''), title: money(c.costUsd) + ' of ' + money(c.budgetUsd) + ' spent' }, el('i'));
+    bar.firstChild.style.width = pct + '%';
+    $('meta').replaceChildren(el('span', {}, 'May ' + state.accessText), bar, el('span', {}, money(c.costUsd) + ' of ' + money(c.budgetUsd)));
     options($('agent'), state.agents, c.agent);
     // When the runtime's models are not known, the model is typed (empty: the agent's).
     const listed = Array.isArray(state.models);
@@ -498,41 +564,41 @@ ${TRANSCRIPT_JS}
     $('effort').title = noEffort ? (c.model || c.agentModel) + ' has no reasoning effort setting.' : 'How much the model thinks before answering. Higher is slower and costs more.';
     options($('focus'), state.folders, c.focus);
     $('commands').checked = !!c.access.commands; $('edits').checked = !!c.access.edits;
+    $('commandsBox').classList.toggle('on', !!c.access.commands); $('editsBox').classList.toggle('on', !!c.access.edits);
     if (document.activeElement !== $('budget')) $('budget').value = c.budgetUsd;
     // Settings change between messages, not during an answer.
     for (const id of ['agent', 'model', 'modelText', 'effort', 'focus', 'commands', 'edits']) $(id).disabled = state.busy;
     if (noEffort) $('effort').disabled = true;
-    $('stop').hidden = !state.busy;
+    $('stop').hidden = !state.busy; $('sendBtn').hidden = state.busy;
     $('toFeature').hidden = state.draft;
     $('note').textContent = state.featureRunning && (c.access.commands || c.access.edits)
       ? 'A feature is running: until it finishes, this chat can only read. Turn off commands and edits, or wait.'
       : '';
-    $('sendBtn').disabled = state.busy;
-    $('hint').textContent = state.busy ? 'Claude is answering. Stop ends the answer.' : 'Enter to send · Shift+Enter for a new line';
+    $('hint').textContent = state.busy ? 'Kode-S is answering · Esc or Stop ends the answer' : 'Enter to send · Shift+Enter for a new line · ↑ for your last message';
   }
 
   // ---- transcript
+  const SUGGESTIONS = [
+    'How does sign-in work, from the page to the database?',
+    'Where is the order total calculated, and which tests cover it?',
+    'What would it take to add a wishlist?',
+    'Explain the folder structure of this project.',
+  ];
   function renderChat() {
-    const chat = $('chat'); chat.textContent = '';
+    T.clear();
     if (state && (state.draft || !entries.length)) {
-      chat.append(el('div', { class: 'welcome' },
+      $('chat').append(el('div', { class: 'hero' },
+        el('div', { class: 'hero-icon' }, icon('sparkle')),
         el('h2', {}, 'Ask Kode-S about your folders'),
-        el('p', {}, 'Claude reads the kodespace folders to answer. Nothing is planned, approved or proven in a chat. For example:'),
-        el('ul', { class: 'examples' },
-          el('li', {}, 'How does sign-in work, from the page to the database?'),
-          el('li', {}, 'Where is the order total calculated, and what tests cover it?'),
-          el('li', {}, 'What would it take to add a wishlist?'),
-          el('li', {}, 'Rename the "cart" variable to "basket" in src/cart.ts (allow edits first).')),
-        el('p', { class: 'muted' }, 'Claude may read only, unless you allow commands or edits above. You approve every edit and every command that is not declared. File references in answers open in the editor.')));
+        el('p', { class: 'muted' }, 'Kode-S reads the kodespace folders to answer. Nothing is planned, approved or proven in a chat.'),
+        el('div', { class: 'suggestions' }, SUGGESTIONS.map((s) => el('button', { class: 'suggestion', onclick: () => { input.value = s; autosize(); input.focus(); } }, s))),
+        el('p', { class: 'muted small' }, 'Kode-S only reads, unless you turn on Commands or Edits below. You approve every edit, and every command that is not declared. File references in answers open in the editor.')));
     }
-    for (const e of entries) { const n = entryNode(e); if (n) chat.append(n); }
+    for (const e of entries) T.add(e);
     renderLive();
     scrollDown(false);
   }
-  function renderLive() {
-    const l = $('live'); l.textContent = '';
-    if (live && state && state.busy) l.append(el('div', { class: 'msg claude' }, el('div', { class: 'bubble' }, el('div', { class: 'who' }, 'Claude' + (liveLabel ? ' · ' + liveLabel : '') + ' · typing…'), live.slice(-6000))));
-  }
+  function renderLive() { T.live(state && state.busy ? live : '', liveLabel); }
   function addEntry(e) {
     if (e.partial) {
       if (e.kind === 'text') { live += e.text; liveLabel = e.label || ''; renderLive(); scrollDown(false); }
@@ -542,13 +608,18 @@ ${TRANSCRIPT_JS}
     const wasEmpty = !entries.length;
     entries.push(e); if (entries.length > 3000) entries = entries.slice(-3000);
     if (wasEmpty) { renderChat(); return; }
-    const n = entryNode(e); if (n) $('chat').append(n);
+    T.add(e);
     renderLive();
     scrollDown(false);
   }
   let follow = true;
-  $('main').addEventListener('scroll', () => { const m = $('main'); follow = m.scrollTop + m.clientHeight >= m.scrollHeight - 40; });
-  function scrollDown(force) { if (force || follow) { const m = $('main'); m.scrollTop = m.scrollHeight; } }
+  const main = $('main');
+  main.addEventListener('scroll', () => { follow = main.scrollTop + main.clientHeight >= main.scrollHeight - 40; $('jump').hidden = follow; });
+  $('jump').addEventListener('click', () => scrollDown(true));
+  function scrollDown(force) {
+    // After the page has laid out what was just added (the live answer is drawn on the next frame).
+    requestAnimationFrame(() => { if (force || follow) { main.scrollTop = main.scrollHeight; follow = true; $('jump').hidden = true; } else $('jump').hidden = false; });
+  }
   function renderPending() {
     const root = $('pending'); root.textContent = '';
     for (const r of (state && state.requests) || []) root.append(r.kind === 'question' ? questionCard(r) : permissionCard(r));
@@ -562,13 +633,14 @@ ${TRANSCRIPT_JS}
       const wasDraft = state && state.draft;
       state = m;
       if (!state.busy) live = '';
-      if (state.prefill && !prefilled && !$('input').value) { $('input').value = state.prefill; prefilled = true; }
+      if (state.prefill && !prefilled && !input.value) { input.value = state.prefill; prefilled = true; autosize(); }
+      T.setRunning(state.busy, (state.requests || []).length > 0);
       renderHeader();
       if (wasDraft && !state.draft) renderChat();
       renderLive();
       renderPending();
     } else if (m.type === 'prefill') {
-      $('input').value = m.text; prefilled = true; $('input').focus();
+      input.value = m.text; prefilled = true; autosize(); input.focus();
     } else if (m.type === 'activityAll') {
       entries = m.entries || []; live = ''; renderChat(); scrollDown(true);
     } else if (m.type === 'activity') {
@@ -576,7 +648,7 @@ ${TRANSCRIPT_JS}
     }
   });
   send('ready');
-  $('input').focus();
+  input.focus();
 })();
 </script>
 </body></html>`;
