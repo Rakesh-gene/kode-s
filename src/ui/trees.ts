@@ -3,9 +3,10 @@ import * as vscode from 'vscode';
 import { describeDecision, describeRequest, summarizeInput, type Coordinator, type PendingRequest } from '../core/coordinator';
 import { excludeMatcher, listDirectory, type DirEntry } from '../core/fileList';
 import { decorationUri, pathKey, type GitDecorations } from './fileDecorations';
-import { agentRole } from '../core/kodespace';
+import { agentRole, agentToolsText, mcpServerUsers } from '../core/kodespace';
+import { featureWorkflow, resolveWorkflow, workflowNames, workflowSummary } from '../core/workflows';
 import { discoverClaudeConfig, setupState } from '../core/setupDiscovery';
-import type { Feature, FeatureStatus, Spec } from '../core/types';
+import { awaitingReview, type Feature, type FeatureStatus, type Kodespace, type Spec } from '../core/types';
 import type { ChatService } from '../core/chat';
 import { describeAccess } from '../core/prompts';
 import type { KodespaceService } from './kodespaceService';
@@ -263,15 +264,73 @@ export class AgentsTree extends Tree {
     const ks = this.ks.current;
     if (!ks) return [];
     const specs = await this.specs();
-    return Object.entries(ks.agents).map(([name, a]) => {
-      const n = leaf(name, `${a.model} · ${a.effort} · ${agentRole(ks, name, specs)}`, 'hubot', a.description);
+    const agents: Node[] = Object.entries(ks.agents).map(([name, a]) => {
+      const tools = agentToolsText(a);
+      const n = leaf(name, `${a.model} · ${a.effort} · ${agentRole(ks, name, specs)}${tools ? ` · ${tools}` : ''}`, 'hubot', [a.description, tools ? `Tools: ${tools}` : ''].filter(Boolean).join('\n\n'));
       n.contextValue = 'agent';
       n.id = `agent:${name}`;
       (n as Node & { agent: string }).agent = name;
       n.command = { command: 'kodeS.editAgent', title: 'Edit Agent', arguments: [name] };
       return n;
     });
+    const servers = Object.entries(ks.mcp_servers ?? {});
+    if (!servers.length) return agents;
+    const group: Node = new vscode.TreeItem('MCP servers', vscode.TreeItemCollapsibleState.Expanded);
+    group.id = 'mcp-servers';
+    group.iconPath = new vscode.ThemeIcon('plug');
+    group.contextValue = 'mcpServers';
+    group.description = String(servers.length);
+    group.children = () =>
+      servers.map(([name, cfg]) => {
+        const users = mcpServerUsers(ks, name);
+        const where = cfg.url ?? [cfg.command, ...(cfg.args ?? [])].join(' ');
+        const n = leaf(name, `${users.length ? `used by ${users.join(', ')}` : 'not given to an agent'} · ${where}`, 'plug', `${where}\n\nGive it to an agent in the agent's form; its tools then run without asking.`);
+        n.id = `mcp:${name}`;
+        n.contextValue = 'mcpServer';
+        (n as Node & { mcpServer: string }).mcpServer = name;
+        return n;
+      });
+    return [...agents, group];
   }
+}
+
+// ---------------------------------------------------------------- Workflows
+
+/** Icon of a workflow by its kind. */
+export function workflowIcon(kind: 'feature' | 'bug'): string {
+  return kind === 'bug' ? 'bug' : 'lightbulb';
+}
+
+export class WorkflowsTree extends Tree {
+  constructor(private readonly ks: KodespaceService) {
+    super();
+  }
+
+  protected async roots(): Promise<Node[]> {
+    const ks = this.ks.current;
+    if (!ks) return [];
+    return workflowNames(ks).map((name) => workflowNode(ks, name));
+  }
+}
+
+function workflowNode(ks: Kodespace, name: string): Node {
+  const wf = resolveWorkflow(ks, name);
+  const n = leaf(wf.title, workflowSummary(wf), workflowIcon(wf.kind));
+  const lines = [
+    `**${wf.title}** (\`${name}\`, ${wf.builtIn ? 'built in' : `a ${wf.kind} workflow`})${wf.description ? `\n\n${wf.description}` : ''}`,
+    '',
+    `- Plans with **${wf.planner}**, gives tasks to **${wf.coder}**, diagnoses with **${wf.diagnoser}**`,
+    `- ${wf.approval ? 'You approve the spec' : 'The spec is approved automatically'}`,
+    ...(wf.testsFirst ? [`- ${wf.kind === 'bug' ? 'The bug is reproduced first: its tests must fail before the fix' : 'The tests come first: they must fail before the change'}`] : []),
+    `- ${wf.proof ? `Proven by tests${wf.repairCycles !== undefined ? `, with ${wf.repairCycles} automatic repair cycle${wf.repairCycles === 1 ? '' : 's'}` : ''}` : 'Without proof'}`,
+    `- ${wf.review ? 'You accept the finished work' : 'Accepted automatically when it is done'}`,
+  ];
+  n.tooltip = new vscode.MarkdownString(lines.join('\n'));
+  n.id = `workflow:${name}`;
+  n.contextValue = wf.builtIn ? 'workflow-builtin' : 'workflow';
+  (n as Node & { workflow: string }).workflow = name;
+  n.command = { command: 'kodeS.editWorkflow', title: 'Edit Workflow', arguments: [name] };
+  return n;
 }
 
 // ---------------------------------------------------------------- Features
@@ -310,24 +369,31 @@ export function progressText(f: Feature, spec: Spec | undefined): string {
   const total = spec?.tasks.length ?? 0;
   const done = spec ? spec.tasks.filter((t) => f.runs.some((r) => r.kind === 'task' && r.taskId === t.id && r.status === 'completed')).length : 0;
   const base = STATUS_TEXT[f.status];
+  if (awaitingReview(f)) return `${base}, awaiting your review`;
+  // A rework runs after every task is done.
+  if (f.status === 'implementing' && total && done >= total && f.reworks?.length) return `reworking (${f.reworks.length})`;
   return f.status === 'implementing' && total ? `${base} ${Math.min(done + 1, total)}/${total}` : base;
 }
 
 export class FeaturesTree extends Tree {
-  constructor(private readonly co: Coordinator) {
+  constructor(
+    private readonly co: Coordinator,
+    private readonly ks: () => Kodespace | undefined = () => undefined,
+  ) {
     super();
   }
 
   protected async roots(): Promise<Node[]> {
     const features = await this.co.listFeatures();
-    const groups: [string, FeatureStatus[]][] = [
-      ['Active', ['planning', 'approved', 'implementing', 'verifying', 'repairing']],
-      ['Needs you', ['awaiting-approval', 'blocked', 'failed', 'stale']],
-      ['Done', ['passed', 'implemented', 'cancelled']],
+    // A finished feature needs the user until they accept it.
+    const groups: [string, (f: Feature) => boolean][] = [
+      ['Active', (f) => ['planning', 'approved', 'implementing', 'verifying', 'repairing'].includes(f.status)],
+      ['Needs you', (f) => ['awaiting-approval', 'blocked', 'failed', 'stale'].includes(f.status) || awaitingReview(f)],
+      ['Done', (f) => ['passed', 'implemented', 'cancelled'].includes(f.status) && !awaitingReview(f)],
     ];
     const out: Node[] = [];
-    for (const [label, statuses] of groups) {
-      const members = features.filter((f) => statuses.includes(f.status));
+    for (const [label, belongs] of groups) {
+      const members = features.filter(belongs);
       if (!members.length) continue;
       const g: Node = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Expanded);
       g.id = `group:${label}`;
@@ -343,11 +409,14 @@ export class FeaturesTree extends Tree {
     const n: Node = new vscode.TreeItem(spec?.title || f.description.split('\n')[0].slice(0, 60), vscode.TreeItemCollapsibleState.Collapsed);
     n.id = `feature:${f.id}:${f.status}`;
     const unproven = f.skipProof && f.status !== 'implemented' ? ' · without proof' : '';
-    n.description = `${progressText(f, spec)}${unproven} · $${f.costUsd.toFixed(2)}`;
+    // Work that is not a plain feature says which workflow it follows (a bug fix, …).
+    const wf = f.workflow ? featureWorkflow(this.ks(), f) : undefined;
+    n.description = `${wf ? `${wf.title} · ` : ''}${progressText(f, spec)}${unproven} · $${f.costUsd.toFixed(2)}`;
     n.iconPath = new vscode.ThemeIcon(STATUS_ICON[f.status]);
-    n.tooltip = new vscode.MarkdownString(`**${STATUS_TEXT[f.status]}**${f.skipProof ? ' (without proof: Kode-S runs no build or tests)' : ''}${f.reason ? `\n\n${f.reason}` : ''}\n\n${f.description}`);
+    n.tooltip = new vscode.MarkdownString(`${wf ? `${wf.title}: ` : ''}**${STATUS_TEXT[f.status]}**${f.skipProof ? ' (without proof: Kode-S runs no build or tests)' : ''}${f.reason ? `\n\n${f.reason}` : ''}\n\n${f.description}`);
     // `-fixable` shows Fix only where it can run (an approved feature whose last proof failed).
-    n.contextValue = `feature-${f.status}${(await this.co.canFix(f.id)) ? '-fixable' : ''}`;
+    // `-review` shows Accept on a finished feature the user has not accepted; `-reworkable` shows Request Rework.
+    n.contextValue = `feature-${f.status}${awaitingReview(f) ? '-review' : ''}${(await this.co.canRework(f.id)) ? '-reworkable' : ''}${(await this.co.canFix(f.id)) ? '-fixable' : ''}`;
     n.command = { command: 'kodeS.openFeature', title: 'Open Feature', arguments: [f.id] };
     (n as Node & { featureId: string }).featureId = f.id;
     n.children = () => {
@@ -356,7 +425,7 @@ export class FeaturesTree extends Tree {
         const runs = f.runs.filter((r) => r.kind === 'task' && r.taskId === t.id);
         const last = runs[runs.length - 1];
         const state = last?.status === 'completed' ? 'done' : last?.status === 'running' ? 'running' : 'pending';
-        kids.push(leaf(`${t.id}: ${t.title}`, `${state} · ${t.folder} · ${t.agent}`, state === 'done' ? 'pass' : state === 'running' ? 'loading~spin' : 'circle-large-outline'));
+        kids.push(leaf(`${t.id}: ${t.title}`, `${state} · ${t.folder} · ${t.agent}${t.phase === 'test' ? ' · tests first' : ''}`, state === 'done' ? 'pass' : state === 'running' ? 'loading~spin' : 'circle-large-outline'));
       }
       for (const p of spec?.proofs ?? []) {
         const r = f.proof?.proofs.find((x) => x.criterion === p.criterion && x.folder === p.folder && x.command === p.command);

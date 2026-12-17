@@ -3,13 +3,14 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { AgentRunSpec } from '../../src/core/agent';
 import { CommandRunner } from '../../src/core/commandRunner';
-import { Coordinator, repairLimit, repairSession, type PendingRequest } from '../../src/core/coordinator';
+import { automaticRepairs, changedDoneTasks, Coordinator, repairLimit, repairSession, reviewAfterFinish, type PendingRequest } from '../../src/core/coordinator';
 import { checkOpenSpec } from '../../src/core/openspec';
-import { addFolder, createKodespace } from '../../src/core/kodespace';
+import { addFolder, createKodespace, upsertAgent, upsertMcpServer } from '../../src/core/kodespace';
+import { upsertWorkflow } from '../../src/core/workflows';
 import { ProofChecker } from '../../src/core/proofChecker';
 import { Redactor } from '../../src/core/redact';
 import { Store } from '../../src/core/store';
-import type { Feature, FolderSetup, Spec, TaskRun } from '../../src/core/types';
+import { awaitingReview, type Feature, type FolderSetup, type Spec, type TaskRun } from '../../src/core/types';
 import { withTimeout } from '../../src/core/util';
 import { CHANGE, crit, ScriptedAdapter, tempDir, waitFor, write, type Script } from './helpers';
 
@@ -36,7 +37,7 @@ const SPEC: Spec = {
   proofs: [{ criterion: 'C1', folder: 'app', command: 'test', kind: 'integration', tests: [TEST_ID] }],
 };
 
-async function harness(scripts: Script[] | ((spec: AgentRunSpec, i: number) => Script), opts: { budget?: number; spec?: Spec; maxRepairCycles?: number } = {}) {
+async function harness(scripts: Script[] | ((spec: AgentRunSpec, i: number) => Script), opts: { budget?: number; spec?: Spec; maxRepairCycles?: number; finishChecks?: number } = {}) {
   const storage = await tempDir('kodes-st-');
   const app = await tempDir('kodes-app-');
   await write(path.join(app, 'run-tests.js'), RUN_TESTS);
@@ -60,7 +61,7 @@ async function harness(scripts: Script[] | ((spec: AgentRunSpec, i: number) => S
     runner,
     proof: new ProofChecker(runner),
     redactor: new Redactor({}),
-    settings: () => ({ featureBudgetUsd: opts.budget ?? 10, taskTimeoutMinutes: 60, maxRepairCycles: opts.maxRepairCycles }),
+    settings: () => ({ featureBudgetUsd: opts.budget ?? 10, taskTimeoutMinutes: 60, maxRepairCycles: opts.maxRepairCycles, finishChecks: opts.finishChecks }),
   });
   const f = await co.createFeature('Add a multiply(a, b) function', opts.budget);
   return { co, store, app, storage, adapter, f };
@@ -81,7 +82,7 @@ const diagnoseScript =
   (strategy: string, cost = 0.05): Script =>
   async () => ({ finalMessage: JSON.stringify({ diagnosis: 'multiply returns the sum', strategy, folder: 'app', instructions: 'fix it' }), costUsd: cost });
 
-async function planned(scripts: Script[], opts?: { budget?: number; maxRepairCycles?: number }) {
+async function planned(scripts: Script[], opts?: { budget?: number; maxRepairCycles?: number; finishChecks?: number }) {
   const h = await harness(scripts, opts);
   await h.co.plan(h.f.id);
   return h;
@@ -866,5 +867,609 @@ describe('looking up the runtime models', () => {
   it('withTimeout gives up after the time limit', async () => {
     await expect(withTimeout(new Promise(() => undefined), 20, 'Listing the models')).rejects.toThrow('Listing the models took longer than 0 s.');
     await expect(withTimeout(Promise.resolve(5), 1000)).resolves.toBe(5);
+  });
+});
+
+describe('self-checks: tasks and fixes check their own work before Kode-S proves it', () => {
+  const wrongThenRight =
+    (results: (string | undefined)[]): Script =>
+    async ({ spec, signal }) => {
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: 'wrong' }));
+      results.push(await spec.beforeFinish!(signal));
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: 'correct' }));
+      results.push(await spec.beforeFinish!(signal));
+      return { finalMessage: 'Implemented.\nHANDOFF: multiply is correct' };
+    };
+
+  it('the finish check sends a task with a failing test back; it fixes it in the same run and the proof passes without a repair', async () => {
+    const sent: (string | undefined)[] = [];
+    const h = await planned([planScript(), wrongThenRight(sent)]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    const f = await status(h.co, h.f.id);
+    expect(f.status).toBe('passed');
+    expect(f.repairs).toEqual([]);
+    expect(h.adapter.runs.map((r) => r.agent.name)).toEqual(['planner', 'coder']);
+    expect(sent[0]).toMatch(/^Kode-S ran this folder's checks before letting you finish \(check 1 of 2\)/);
+    expect(sent[0]).toContain(`- failed: ${TEST_ID}`);
+    expect(sent[0]).not.toMatch(/last time/);
+    expect(sent[1]).toBeUndefined();
+    const activity = (await h.store.readActivity(h.f.id, 500)) as { kind: string; text: string }[];
+    expect(activity.some((e) => e.text === 'Checks fail in app: Claude was sent back to fix them (1 of 2)')).toBe(true);
+    expect(activity.some((e) => e.text === 'Checks pass in app')).toBe(true);
+    // The task was told about the tool and the finish check.
+    const task = h.adapter.runs[1];
+    expect(task.prompt).toMatch(/## Check your work as you go\n- Run this folder's commands with the mcp__kodes__check tool \("build", "test"\)/);
+    expect(task.prompt).toMatch(/When you finish, Kode-S runs this folder's build and required tests itself/);
+    expect(task.beforeFinishTimeoutSeconds).toBe(60 + 900 + 60);
+  });
+
+  it('past kodeS.finishChecks the run may finish, and proof and repair decide as before', async () => {
+    const sent: (string | undefined)[] = [];
+    const stubborn: Script = async ({ spec, signal }) => {
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: 'wrong' }));
+      sent.push(await spec.beforeFinish!(signal));
+      sent.push(await spec.beforeFinish!(signal));
+      return { finalMessage: 'HANDOFF: tried' };
+    };
+    const h = await planned([planScript(), stubborn, diagnoseScript('compute the product'), implScript('correct')], { finishChecks: 1 });
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    const f = await status(h.co, h.f.id);
+    expect(f.status).toBe('passed');
+    expect(sent[0]).toMatch(/check 1 of 1[\s\S]*This is the last time Kode-S sends you back/);
+    expect(sent[1]).toBeUndefined();
+    expect(f.repairs.map((r) => r.outcome)).toEqual(['passed']);
+    // The fix gets the same tools and finish check as a task.
+    const fix = h.adapter.runs[3];
+    expect(fix.tools?.map((t) => t.name)).toEqual(['check']);
+    expect(fix.beforeFinish).toBeTypeOf('function');
+    expect(fix.prompt).toContain('## Check your work as you go');
+  });
+
+  it('the check tool runs declared commands without asking; 0 finish checks keeps the tool; the shell guard refuses shell edits', async () => {
+    const seen: { text: string; isError?: boolean }[] = [];
+    let guard: AgentRunSpec['guardCommand'];
+    const usesTool: Script = async ({ spec, signal }) => {
+      expect(spec.beforeFinish).toBeUndefined();
+      const check = spec.tools!.find((t) => t.name === 'check')!;
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: 'wrong' }));
+      seen.push(await check.run({ command: 'test' }, signal));
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: 'correct' }));
+      seen.push(await check.run({ command: 'test' }, signal));
+      seen.push(await check.run({ command: 'build' }, signal));
+      guard = spec.guardCommand;
+      return { finalMessage: 'HANDOFF: done' };
+    };
+    const h = await planned([planScript(), usesTool], { finishChecks: 0 });
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('passed');
+    expect(seen[0]).toEqual({ text: expect.stringMatching(new RegExp(`FAILED \\(exit 1\\)\\n- failed: ${TEST_ID}`)), isError: false });
+    expect(seen[1].text).toMatch(new RegExp(`PASSED \\(exit 0\\)\\n- passed: ${TEST_ID}`));
+    expect(seen[2].text).toMatch(/^build \(`.*`\): PASSED \(exit 0\)$/);
+    expect(h.co.broker.all()).toEqual([]);
+    expect(h.adapter.runs[1].prompt).not.toMatch(/When you finish, Kode-S runs/);
+    expect(guard!("sed -i 's/+/*/' src.js")).toMatch(/Edit or Write tool/);
+    expect(guard!(`${node} run-tests.js 2>&1 | tail -3`)).toMatch(/mcp__kodes__check tool instead \(command "test"\)/);
+    expect(guard!('git diff --stat')).toBeUndefined();
+    const activity = (await h.store.readActivity(h.f.id, 500)) as { kind: string; text: string }[];
+    expect(activity.filter((e) => e.kind === 'command' && e.text.includes('(check'))).toHaveLength(6);
+  });
+
+  it('a task followed by another in the same folder only builds when it finishes; the last one runs the required tests', async () => {
+    const twoTasks: Spec = { ...SPEC, tasks: [SPEC.tasks[0], { ...SPEC.tasks[0], id: 'T2', title: 'Test multiply' }] };
+    const finished: (string | undefined)[] = [];
+    const task: Script = async ({ spec, signal }) => {
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: 'correct' }));
+      finished.push(await spec.beforeFinish!(signal));
+      return { finalMessage: 'HANDOFF: done' };
+    };
+    const h = await planned([planScript(twoTasks), task, task]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('passed');
+    expect(finished).toEqual([undefined, undefined]);
+    expect(h.adapter.runs[1].prompt).toMatch(/runs this folder's build itself \(a later task in this folder completes its required tests\)/);
+    expect(h.adapter.runs[2].prompt).toMatch(/runs this folder's build and required tests itself/);
+    const activity = (await h.store.readActivity(h.f.id, 500)) as { kind: string; text: string }[];
+    const checks = activity.filter((e) => e.kind === 'command' && e.text.includes('$') && e.text.includes('(check'));
+    // T1: build, then the test command for its exit code; T2: build, then the required test.
+    expect(checks.map((e) => e.text.replace(/^.*\(check/, '(check'))).toEqual(['(check)', '(check)', '(check)', '(check: 1 test)']);
+    expect(activity.filter((e) => e.text.startsWith('Checking app before the run finishes')).map((e) => e.text)).toEqual([
+      'Checking app before the run finishes: build',
+      'Checking app before the run finishes: build and required tests',
+    ]);
+  });
+
+  it('without proof a task gets the check tool for its declared commands, and no finish check', async () => {
+    const h = await harness([planScript(), implScript('correct')]);
+    const f0 = await h.co.createFeature('Add multiply without proof', undefined, { skipProof: true });
+    await h.co.plan(f0.id);
+    await h.co.approve(f0.id);
+    await h.co.implement(f0.id);
+    expect((await status(h.co, f0.id)).status).toBe('implemented');
+    const task = h.adapter.runs[1];
+    expect(task.tools?.map((t) => t.name)).toEqual(['check']);
+    expect(task.beforeFinish).toBeUndefined();
+    expect(task.prompt).toContain('## Check your work as you go');
+    expect(task.prompt).not.toMatch(/Write the required tests early/);
+  });
+});
+
+describe('the planner submits the spec with a tool', () => {
+  const unknownCommand: Spec = { ...SPEC, proofs: [{ ...SPEC.proofs[0], command: 'nope' }] };
+  const submits =
+    (specs: unknown[], results: { text: string; isError?: boolean }[], finalMessage = 'Submitted the multiply spec.'): Script =>
+    async ({ spec, signal }) => {
+      const tool = spec.tools!.find((t) => t.name === 'submit_spec')!;
+      for (const s of specs) results.push(await tool.run({ spec: s }, signal));
+      return { finalMessage };
+    };
+
+  it('problems come back at once, and the accepted spec needs no correction run', async () => {
+    const results: { text: string; isError?: boolean }[] = [];
+    const h = await harness([submits([unknownCommand, SPEC], results)]);
+    await h.co.plan(h.f.id);
+    const f = await status(h.co, h.f.id);
+    expect(f.status).toBe('awaiting-approval');
+    expect(h.adapter.runs).toHaveLength(1);
+    expect(results[0].isError).toBe(true);
+    expect(results[0].text).toMatch(/^Kode-S can't approve this spec yet:\n- .*"nope"/);
+    expect(results[1]).toEqual({ text: "Kode-S accepted the spec. End your turn now with one short sentence; don't repeat the spec." });
+    expect((await h.co.readSpec(h.f.id)).spec?.title).toBe('Multiply');
+    const prompt = h.adapter.runs[0].prompt;
+    expect(prompt).toMatch(/## Answer\nSubmit the spec with the mcp__kodes__submit_spec tool/);
+    expect(prompt).toMatch(/Never tell a task not to run its tests or not to build/);
+    expect(prompt).not.toMatch(/Kode-S runs them\./);
+  });
+
+  it('a submitted spec without tasks stops as nothing to build', async () => {
+    const results: { text: string; isError?: boolean }[] = [];
+    const h = await harness([submits([{ ...SPEC, tasks: [], summary: 'multiply already exists.' }], results, 'Nothing to build.')]);
+    await h.co.plan(h.f.id);
+    const f = await status(h.co, h.f.id);
+    expect(results[0].text).toMatch(/nothing needs building/);
+    expect(f.status).toBe('blocked');
+    expect(f.reason).toMatch(/^Claude found nothing to build\. multiply already exists\./);
+  });
+
+  it('a submission still rejected at the end goes to a correction run in the same session; the JSON in a reply still counts without the tool', async () => {
+    const results: { text: string; isError?: boolean }[] = [];
+    const h = await harness([submits([unknownCommand], results, 'I could not fix it.'), planScript()]);
+    await h.co.plan(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('awaiting-approval');
+    expect(h.adapter.runs).toHaveLength(2);
+    expect(h.adapter.runs[1].resumeSessionId).toBe('session-0');
+    expect(h.adapter.runs[1].prompt).toMatch(/"nope"[\s\S]*Submit the corrected spec with the mcp__kodes__submit_spec tool/);
+  });
+});
+
+describe('review: a finished feature waits for you to accept it or ask for rework', () => {
+  const reworkScript =
+    (value: 'correct' | 'wrong', handoff = 'multiply rounds now'): Script =>
+    async ({ spec }) => {
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: value, rounded: true }));
+      return { finalMessage: `Done.\nHANDOFF: ${handoff}`, costUsd: 0.05 };
+    };
+
+  it('a passed feature waits for review, and Accept closes it', async () => {
+    const h = await planned([planScript(), implScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    let f = await status(h.co, h.f.id);
+    expect(f).toMatchObject({ status: 'passed', review: 'pending' });
+    expect(awaitingReview(f)).toBe(true);
+    expect(await h.co.canRework(h.f.id)).toBe(true);
+
+    await h.co.accept(h.f.id);
+    f = await status(h.co, h.f.id);
+    expect(f).toMatchObject({ status: 'passed', review: 'accepted' });
+    expect(f.acceptedAt).toEqual(expect.any(String));
+    expect(awaitingReview(f)).toBe(false);
+    const activity = (await h.store.readActivity(h.f.id, 500)) as { kind: string; text: string }[];
+    expect(activity.some((e) => e.text === 'Accepted by you: the feature is done.')).toBe(true);
+  });
+
+  it('only a finished feature can be accepted or reworked', async () => {
+    const h = await planned([planScript()]);
+    await expect(h.co.accept(h.f.id)).rejects.toThrow(/Only a finished feature can be accepted/);
+    expect(await h.co.canRework(h.f.id)).toBe(false);
+    await expect(h.co.rework(h.f.id, 'Round the result.')).rejects.toThrow(/Rework applies to a finished feature/);
+  });
+
+  it('rework continues the session that built the folder, Kode-S proves the feature again, and it waits for review again', async () => {
+    const h = await planned([planScript(), implScript('correct'), reworkScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    await h.co.accept(h.f.id);
+    const firstProof = (await status(h.co, h.f.id)).proof!;
+
+    await h.co.rework(h.f.id, 'Round the result to two decimals.');
+    const f = await status(h.co, h.f.id);
+    expect(f).toMatchObject({ status: 'passed', review: 'pending' });
+    expect(f.reworks).toEqual([{ at: expect.any(String), request: 'Round the result to two decimals.' }]);
+    expect(f.proof?.passed).toBe(true);
+    expect(f.proof?.at).not.toBe(firstProof.at);
+    expect(f.runs.map((r) => r.kind)).toEqual(['plan', 'task', 'rework']);
+    expect(f.runs[2].handoff).toBe('multiply rounds now');
+
+    const run = h.adapter.runs[2];
+    expect(run).toMatchObject({ mode: 'write', resumeSessionId: 'session-1', agent: { name: 'coder' } });
+    expect(run.tools?.map((t) => t.name)).toEqual(['check']);
+    expect(run.prompt).toMatch(/^The user reviewed the feature "Multiply" now that it is implemented and proven, and asks for more work: rework 1, in folder "app"\./);
+    expect(run.prompt).toContain('## What the user asks\nRound the result to two decimals.');
+    expect(run.prompt).toContain(`## Tests the spec requires in "app"\n- ${TEST_ID}`);
+    expect(run.prompt).toContain('update that test to the new behavior');
+    // One folder: no split of the request, and the continued session needs no feature summary.
+    expect(run.prompt).not.toContain('## Your part');
+    expect(run.prompt).not.toContain('Acceptance criteria:');
+
+    const activity = (await h.store.readActivity(h.f.id, 500)) as { kind: string; text: string }[];
+    expect(activity.some((e) => e.kind === 'user' && e.text === 'Round the result to two decimals.')).toBe(true);
+    await h.co.accept(h.f.id);
+    expect((await status(h.co, h.f.id)).review).toBe('accepted');
+  });
+
+  it('a rework that breaks the proof is repaired with automatic cycles of its own', async () => {
+    const h = await planned(
+      [planScript(), implScript('wrong'), diagnoseScript('compute the product'), implScript('correct'), reworkScript('wrong'), diagnoseScript('keep the rounding, multiply again'), implScript('correct')],
+      { maxRepairCycles: 1 },
+    );
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('passed');
+
+    // The one automatic cycle was used before the rework; the rework round gets its own.
+    await h.co.rework(h.f.id, 'Round the result.');
+    const f = await status(h.co, h.f.id);
+    expect(f).toMatchObject({ status: 'passed', review: 'pending' });
+    expect(f.repairs.map((r) => [r.rework, r.outcome])).toEqual([
+      [undefined, 'passed'],
+      [1, 'passed'],
+    ]);
+    expect(f.runs.map((r) => r.kind)).toEqual(['plan', 'task', 'diagnose', 'fix', 'rework', 'diagnose', 'fix']);
+    expect(f.runs.map((r) => r.round)).toEqual([undefined, undefined, undefined, 1, 1, undefined, 2]);
+    // The second diagnosis knows the whole history, and that the rework must be kept.
+    const diagnosis = h.adapter.runs[5].prompt;
+    expect(diagnosis).toContain(
+      '## What has been done so far (each run\'s handoff, oldest first)\n- T1 in app: multiply is wrong\n- Fix (repair 1) in app: multiply is correct\n- Rework 1 ("Round the result.") in app: multiply rounds now',
+    );
+    expect(diagnosis).toContain('## Changes the user asked for after reviewing (keep them)\n- Rework 1: Round the result.');
+  });
+
+  it('a stopped rework leaves the feature to continue, and Continue proves it again for review', async () => {
+    const stopped: Script = async () => ({ status: 'budget', finalMessage: '', costUsd: 0.05 });
+    const h = await planned([planScript(), implScript('correct'), stopped]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    await h.co.rework(h.f.id, 'Round the result.');
+    let f = await status(h.co, h.f.id);
+    expect(f.status).toBe('blocked');
+    expect(f.reason).toMatch(/^Rework 1 in app reached its cost limit/);
+    await h.co.implement(h.f.id);
+    f = await status(h.co, h.f.id);
+    expect(f).toMatchObject({ status: 'passed', review: 'pending' });
+  });
+
+  it('without proof, a rework comes back implemented for review, and Kode-S runs nothing', async () => {
+    const h = await harness([planScript(), implScript('wrong'), reworkScript('wrong')]);
+    const f0 = await h.co.createFeature('Add multiply', undefined, { skipProof: true });
+    await h.co.plan(f0.id);
+    await h.co.approve(f0.id);
+    await h.co.implement(f0.id);
+    expect(await status(h.co, f0.id)).toMatchObject({ status: 'implemented', review: 'pending' });
+
+    await h.co.rework(f0.id, 'Handle negative numbers.');
+    const f = await status(h.co, f0.id);
+    expect(f).toMatchObject({ status: 'implemented', review: 'pending' });
+    expect(f.proof).toBeUndefined();
+    const run = h.adapter.runs[2];
+    expect(run.prompt).toMatch(/now that it is implemented, and asks for more work/);
+    expect(run.prompt).not.toContain('Tests the spec requires');
+    expect(run.beforeFinish).toBeUndefined();
+  });
+
+  it('a feature in two folders is reworked in each, in task order; a folder left alone needs no checks', async () => {
+    const h = await harness([]);
+    const web = await tempDir('kodes-web-');
+    await write(path.join(web, 'run-tests.js'), RUN_TESTS);
+    await h.store.writeKodespace(addFolder((await h.store.readKodespace())!, web, 'web').kodespace);
+    await h.store.writeSetup('web', (await h.store.readSetup('app'))!);
+    const two: Spec = {
+      ...SPEC,
+      criteria: [crit('C1', 'multiply(a, b) returns a*b'), crit('C2', 'the page shows the product')],
+      tasks: [...SPEC.tasks, { id: 'T2', folder: 'web', agent: 'coder', title: 'Show the product', instructions: 'Show multiply on the page.' }],
+      proofs: [...SPEC.proofs, { criterion: 'C2', folder: 'web', command: 'test', kind: 'integration', tests: [TEST_ID] }],
+    };
+    const finish: (string | undefined)[] = [];
+    const reworkWeb: Script = async ({ spec, signal }) => {
+      finish.push(await spec.beforeFinish!(signal));
+      return { finalMessage: 'Nothing to change here.\nHANDOFF: no change needed in web' };
+    };
+    const scripts = [planScript(two), implScript('correct'), implScript('correct'), reworkScript('correct'), reworkWeb];
+    const co = new Coordinator({
+      store: h.store,
+      adapter: (h.adapter = new ScriptedAdapter(scripts)),
+      runner: new CommandRunner(),
+      proof: new ProofChecker(new CommandRunner()),
+      redactor: new Redactor({}),
+      settings: () => ({ featureBudgetUsd: 10, taskTimeoutMinutes: 60 }),
+    });
+    const f0 = await co.createFeature('Multiply, on the page');
+    await co.plan(f0.id);
+    await co.approve(f0.id);
+    await co.implement(f0.id);
+    expect((await status(co, f0.id)).status).toBe('passed');
+
+    await co.rework(f0.id, 'Round the result.');
+    const f = await status(co, f0.id);
+    expect(f).toMatchObject({ status: 'passed', review: 'pending' });
+    const [, , , app, onWeb] = h.adapter.runs;
+    expect(app).toMatchObject({ folder: h.app, resumeSessionId: 'session-1' });
+    expect(onWeb).toMatchObject({ folder: web, resumeSessionId: 'session-2' });
+    expect(app.prompt).toContain('## Your part\nThis feature spans the folders "app", "web".');
+    expect(onWeb.prompt).toContain('## Already done for this request\n- app: multiply rounds now');
+    expect(onWeb.prompt).toMatch(/If nothing in "web" needs to change, change nothing and say so\./);
+    // web is as it was when the proof passed: the finish check runs nothing there.
+    expect(finish).toEqual([undefined]);
+    const activity = (await h.store.readActivity(f0.id, 500)) as { kind: string; text: string }[];
+    expect(activity.some((e) => e.text === 'Nothing changed in web since the last proof passed: no checks needed')).toBe(true);
+  });
+
+  it('a re-verification after the source went stale keeps the acceptance when Claude changed nothing', () => {
+    const run = (startedAt: string, kind: TaskRun['kind'] = 'task'): TaskRun => ({ kind, agent: 'coder', folder: 'app', model: 'm', effort: 'high', status: 'completed', costUsd: 0, startedAt });
+    const at = '2026-12-17T10:00:00.000Z';
+    expect(reviewAfterFinish({ review: 'accepted', acceptedAt: at, runs: [run('2026-12-17T09:00:00.000Z')] })).toBe('accepted');
+    expect(reviewAfterFinish({ review: 'accepted', acceptedAt: at, runs: [run('2026-12-17T11:00:00.000Z', 'diagnose')] })).toBe('accepted');
+    for (const kind of ['task', 'fix', 'rework'] as const) expect(reviewAfterFinish({ review: 'accepted', acceptedAt: at, runs: [run('2026-12-17T11:00:00.000Z', kind)] })).toBe('pending');
+    expect(reviewAfterFinish({ review: 'pending', runs: [] })).toBe('pending');
+    expect(reviewAfterFinish({ runs: [run('2026-12-17T09:00:00.000Z')] })).toBe('pending');
+  });
+
+  it('automatic repairs are counted per rework round', () => {
+    const r = (rework?: number, requested?: boolean) => ({ cycle: 1, diagnosis: '', strategy: '', folder: 'app', outcome: 'failed' as const, rework, requested });
+    expect(automaticRepairs({ repairs: [r(), r(), r(undefined, true)] })).toBe(2);
+    expect(automaticRepairs({ repairs: [r(), r()], reworks: [{ at: '', request: 'x' }] })).toBe(0);
+    expect(automaticRepairs({ repairs: [r(), r(1), r(2)], reworks: [{ at: '', request: 'x' }, { at: '', request: 'y' }] })).toBe(1);
+  });
+});
+
+describe('a re-plan continues the feature: tasks already done are kept', () => {
+  it('the planner is told which tasks are done, a spec that changes them is sent back, and only new tasks run', async () => {
+    const changed: Spec = { ...SPEC, tasks: [{ ...SPEC.tasks[0], instructions: 'Implement divide.' }] };
+    const more: Spec = { ...SPEC, tasks: [...SPEC.tasks, { id: 'T2', folder: 'app', agent: 'coder', title: 'Add divide', instructions: 'Implement divide.' }] };
+    const h = await planned([planScript(), implScript('correct'), planScript(changed), planScript(more), implScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    await h.co.plan(h.f.id, 'Also add divide.');
+    expect((await status(h.co, h.f.id)).status).toBe('awaiting-approval');
+    expect(h.adapter.runs[2].prompt).toContain('Also add divide.\n\nTasks T1 are already implemented. Keep them in the spec unchanged, with the same IDs');
+    expect(h.adapter.runs[3].prompt).toContain('Task T1 is already implemented, so Kode-S does not run it again, but this spec changes it.');
+    // The user's words are recorded as they wrote them.
+    const activity = (await h.store.readActivity(h.f.id, 500)) as { kind: string; text: string }[];
+    expect(activity.filter((e) => e.kind === 'user').map((e) => e.text)).toEqual(['Add a multiply(a, b) function', 'Also add divide.']);
+
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect(await status(h.co, h.f.id)).toMatchObject({ status: 'passed', review: 'pending' });
+    expect(h.adapter.runs.map((r) => r.prompt.match(/^Implement task (T\d)/)?.[1]).filter(Boolean)).toEqual(['T1', 'T2']);
+    // The new task is told what the earlier one did.
+    expect(h.adapter.runs[4].prompt).toContain('## Notes from earlier work (oldest first)\n- T1 in app: multiply is correct');
+  });
+
+  it('only a changed task that is done is a problem', () => {
+    const done = SPEC.tasks;
+    expect(changedDoneTasks(done, SPEC)).toEqual([]);
+    expect(changedDoneTasks(done, { ...SPEC, tasks: [{ ...SPEC.tasks[0], title: 'A new title' }] })).toEqual([]);
+    expect(changedDoneTasks(done, { ...SPEC, tasks: [] })).toEqual([]);
+    expect(changedDoneTasks(done, { ...SPEC, tasks: [{ ...SPEC.tasks[0], folder: 'web' }] })).toHaveLength(1);
+  });
+});
+
+describe('work is handed on between runs', () => {
+  it('the diagnosis gets what the task did; a fix in a new session gets its folder\'s record', async () => {
+    const gone: Script = async () => ({ status: 'failed', finalMessage: '', error: 'No conversation found', costUsd: 0 });
+    const h = await planned([planScript(), implScript('wrong'), diagnoseScript('compute the product'), gone, implScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('passed');
+    const [, , diagnose, continued, fresh] = h.adapter.runs;
+    expect(diagnose.prompt).toContain("## What has been done so far (each run's handoff, oldest first)\n- T1 in app: multiply is wrong");
+    // The continued session knows its own work; the new one is told.
+    expect(continued.prompt).not.toContain('What earlier runs did');
+    expect(fresh.prompt).toContain('## What earlier runs did in "app" (oldest first)\n- T1 in app: multiply is wrong');
+  });
+
+  it('when the finish check sent the task back after its HANDOFF, the handoff is kept', async () => {
+    const sentBack: Script = async ({ spec }) => {
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: 'correct' }));
+      return { finalMessage: 'Fixed the failing test; the checks pass.', handoffMessage: 'Implemented.\nHANDOFF: multiply is in src/math.js, exported from index.js' };
+    };
+    const h = await planned([planScript(), sentBack]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    const f = await status(h.co, h.f.id);
+    expect(f.runs[1].handoff).toBe("multiply is in src/math.js, exported from index.js Then, after Kode-S's checks: Fixed the failing test; the checks pass.");
+  });
+
+  it('the user\'s answers are kept on the feature, and tasks and re-plans get them', async () => {
+    const ask: Script = async (ctl) => {
+      await ctl.ask({ kind: 'question', questions: [{ question: 'Integers only?', options: [{ label: 'Yes' }, { label: 'No' }] }] });
+      return planScript()(ctl);
+    };
+    const h = await harness([ask, implScript('correct'), planScript()]);
+    h.co.requestsChanged.on((rs) => {
+      const p = rs.find((r) => r.state === 'pending');
+      if (p) h.co.decide(p.request.id, { type: 'answer', answers: { 'Integers only?': 'No, decimals too' } });
+    });
+    await h.co.plan(h.f.id);
+    await waitFor(async () => !!(await status(h.co, h.f.id)).answers?.length);
+    expect((await status(h.co, h.f.id)).answers).toEqual([{ at: expect.any(String), question: 'Integers only?', answer: 'No, decimals too' }]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect(h.adapter.runs[1].prompt).toContain("## The user's answers to earlier questions\nThe user answered these during this feature. They still hold unless the spec says otherwise.\n- Integers only?\n  Answer: No, decimals too");
+    await h.co.plan(h.f.id, 'Also handle zero.');
+    expect(h.adapter.runs[2].prompt).toContain('Answer: No, decimals too');
+  });
+
+  it('a task retried in a new session is told how far the interrupted attempt got', async () => {
+    const half: Script = async () => ({ status: 'budget', finalMessage: 'Wrote multiply; the test is still missing.', costUsd: 0.2 });
+    const gone: Script = async () => ({ status: 'failed', finalMessage: '', error: 'No conversation found', costUsd: 0 });
+    const h = await planned([planScript(), half, gone, implScript('correct')]);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('blocked');
+    await h.co.raiseBudget(h.f.id, 20);
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('passed');
+    expect(h.adapter.runs[2].resumeSessionId).toBe('session-1');
+    expect(h.adapter.runs[3].prompt).toMatch(/^An earlier attempt at this task was interrupted and may have left partial changes\. Inspect the folder and complete the work\.\nIts last message was:\n> Wrote multiply; the test is still missing\./);
+  });
+});
+
+describe('bug fixes: the investigator plans, tests reproduce the bug first, then the fix', () => {
+  const BUG: Spec = {
+    ...SPEC,
+    change: 'fix-multiply',
+    title: 'multiply adds instead of multiplying',
+    cause: 'multiply() uses + instead of *.',
+    tasks: [
+      { id: 'T1', folder: 'app', agent: 'coder', title: 'Reproduce: test multiply', instructions: 'Write the test.', phase: 'test' },
+      { id: 'T2', folder: 'app', agent: 'coder', title: 'Fix multiply', instructions: 'Use *.' },
+    ],
+  };
+  // The test task: the code still has the bug, so the test it writes fails.
+  const writesTest =
+    (finished: (string | undefined)[] = [], impl: 'wrong' | 'correct' = 'wrong'): Script =>
+    async ({ spec, signal }) => {
+      await write(path.join(spec.folder, 'impl.json'), JSON.stringify({ multiply: impl }));
+      if (spec.beforeFinish) finished.push(await spec.beforeFinish(signal));
+      return { finalMessage: 'HANDOFF: wrote the test' };
+    };
+
+  async function bug(scripts: Script[]) {
+    const h = await harness(scripts);
+    const f = await h.co.createFeature('multiply(2, 3) returns 5 instead of 6', undefined, { workflow: 'bug' });
+    return { ...h, f };
+  }
+
+  it('the investigator plans read-only with its tools; the tests run first and fail; the fix gets the reproduction; it waits for review', async () => {
+    const finished: (string | undefined)[] = [];
+    const h = await bug([planScript(BUG), writesTest(finished), implScript('correct')]);
+    await h.co.plan(h.f.id);
+    let f = await status(h.co, h.f.id);
+    expect(f.workflow).toBe('bug');
+    expect(f.status).toBe('awaiting-approval');
+    const plan = h.adapter.runs[0];
+    expect(plan.agent.name).toBe('investigator');
+    expect(plan.mode).toBe('read-only');
+    expect(plan.prompt).toMatch(/^Investigate this bug and plan its fix\./);
+    expect(plan.tools?.map((t) => t.name)).toEqual(expect.arrayContaining(['git', 'run_command']));
+    expect(plan.role).toContain('mcp__kodes__run_command');
+
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    f = await status(h.co, h.f.id);
+    expect(f.status).toBe('passed');
+    expect(f.review).toBe('pending');
+    expect(h.adapter.runs.map((r) => r.agent.name)).toEqual(['investigator', 'coder', 'coder']);
+    // The test task's finish check found its test failing, as it should.
+    expect(finished).toEqual([undefined]);
+    expect(f.reproduction).toMatchObject({ confirmed: true, proofs: [{ folder: 'app', tests: [{ id: TEST_ID, status: 'failed' }] }] });
+    expect(h.adapter.runs[1].prompt).toContain('## Tests to write now (they must FAIL until the bug is fixed)');
+    expect(h.adapter.runs[2].prompt).toContain('multiply() uses + instead of *.');
+    expect(h.adapter.runs[2].prompt).toContain(`- failed: ${TEST_ID}`);
+    const activity = (await h.store.readActivity(h.f.id, 500)) as { kind: string; text: string }[];
+    expect(activity.some((e) => e.text === 'Reproduced: 1 test fails because of the bug, as it should. Now the fix.')).toBe(true);
+  });
+
+  it('a test that passes before the fix blocks; Continue checks again, and you can go on without a reproduction', async () => {
+    const sent: (string | undefined)[] = [];
+    const h = await bug([planScript(BUG), writesTest(sent, 'correct'), implScript('correct')]);
+    await h.co.plan(h.f.id);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    let f = await status(h.co, h.f.id);
+    // The finish check sent the test task back (twice, the default), then Kode-S checked itself.
+    expect(sent[0]).toMatch(/^Kode-S ran the tests you wrote before letting you finish \(check 1 of 2\)/);
+    expect(f.status).toBe('blocked');
+    expect(f.reason).toMatch(new RegExp(`^The tests don't reproduce the bug yet: "${TEST_ID}" passes already, so it does not reproduce the bug\\..* Fix the tests and Continue, re-plan with feedback, or continue without a reproduction\\.$`));
+    expect(f.reproduction).toMatchObject({ confirmed: false });
+    expect(h.adapter.runs).toHaveLength(2);
+
+    await h.co.implement(h.f.id);
+    expect((await status(h.co, h.f.id)).status).toBe('blocked');
+    expect(h.adapter.runs).toHaveLength(2);
+
+    await h.co.continueWithoutReproduction(h.f.id);
+    expect((await status(h.co, h.f.id)).reproduction?.waived).toBe(true);
+    await h.co.implement(h.f.id);
+    f = await status(h.co, h.f.id);
+    expect(f.status).toBe('passed');
+    expect(h.adapter.runs.map((r) => r.agent.name)).toEqual(['investigator', 'coder', 'coder']);
+    await expect(h.co.continueWithoutReproduction(h.f.id)).rejects.toThrow(/no failed tests-first check/);
+  });
+
+  it('a workflow without approval or review approves the spec, implements it and accepts it when it passes', async () => {
+    const h = await harness([planScript(), implScript('correct')]);
+    await h.store.writeKodespace(upsertWorkflow((await h.store.readKodespace())!, 'quick', { approval: false, review: false }));
+    const f0 = await h.co.createFeature('Add multiply quickly', undefined, { workflow: 'quick' });
+    await h.co.plan(f0.id);
+    const f = await status(h.co, f0.id);
+    expect(f.status).toBe('passed');
+    expect(f.approval).toBeDefined();
+    expect(f.review).toBe('accepted');
+    expect(f.acceptedAt).toBeDefined();
+    const activity = (await h.store.readActivity(f0.id, 500)) as { kind: string; text: string }[];
+    expect(activity.some((e) => e.text === 'Approved automatically: the quick workflow does not ask for approval.')).toBe(true);
+    await expect(h.co.createFeature('x', undefined, { workflow: 'nope' })).rejects.toThrow(/does not exist/);
+  });
+
+  it("a workflow's own diagnoser and number of repair cycles are used", async () => {
+    const h = await harness([planScript(), implScript('wrong'), diagnoseScript('compute the product'), implScript('wrong')]);
+    await h.store.writeKodespace(upsertWorkflow((await h.store.readKodespace())!, 'strict', { repair_cycles: 1, diagnoser: 'investigator' }));
+    const f0 = await h.co.createFeature('Add multiply', undefined, { workflow: 'strict' });
+    await h.co.plan(f0.id);
+    await h.co.approve(f0.id);
+    await h.co.implement(f0.id);
+    const f = await status(h.co, f0.id);
+    expect(f.status).toBe('failed');
+    expect(f.repairs).toHaveLength(1);
+    expect(h.adapter.runs.map((r) => r.agent.name)).toEqual(['planner', 'coder', 'investigator', 'coder']);
+  });
+
+  it("an agent's tools and MCP servers reach its runs; a missing environment variable blocks before the run starts", async () => {
+    const h = await harness([planScript(), implScript('correct')]);
+    let ks = (await h.store.readKodespace())!;
+    ks = upsertMcpServer(ks, 'tracker', { command: node, args: ['tracker.js'], env: { TOKEN: '${env:KODES_TEST_TRACKER_TOKEN}' } });
+    ks = upsertAgent(ks, 'coder', { ...ks.agents.coder, tools: ['web', 'git'], mcp: ['tracker'] });
+    await h.store.writeKodespace(ks);
+    delete process.env.KODES_TEST_TRACKER_TOKEN;
+    await h.co.plan(h.f.id);
+    await h.co.approve(h.f.id);
+    await h.co.implement(h.f.id);
+    let f = await status(h.co, h.f.id);
+    expect(f.status).toBe('blocked');
+    expect(f.reason).toBe('The MCP server "tracker" needs the environment variable KODES_TEST_TRACKER_TOKEN, which is not set for VS Code. Set it, or edit the agent "coder".');
+    expect(h.adapter.runs).toHaveLength(1);
+
+    process.env.KODES_TEST_TRACKER_TOKEN = 'secret-1';
+    try {
+      await h.co.implement(h.f.id);
+    } finally {
+      delete process.env.KODES_TEST_TRACKER_TOKEN;
+    }
+    f = await status(h.co, h.f.id);
+    expect(f.status).toBe('passed');
+    const task = h.adapter.runs[1];
+    expect(task.web).toBe(true);
+    expect(task.mcpServers).toEqual({ tracker: { command: node, args: ['tracker.js'], env: { TOKEN: 'secret-1' } } });
+    expect(task.tools?.map((t) => t.name)).toEqual(['check', 'git']);
+    expect(task.role).toContain('mcp__kodes__git');
+    expect(task.role).toContain('The MCP server "tracker"');
+    // The planner was not given them.
+    expect(h.adapter.runs[0].web).toBeUndefined();
+    expect(h.adapter.runs[0].mcpServers).toBeUndefined();
   });
 });

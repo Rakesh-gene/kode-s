@@ -83,7 +83,7 @@ export function renderOpenSpec(spec: Spec, ctx: OpenSpecContext = {}): OpenSpecC
     '# Tasks',
     '',
     '## 1. Implementation',
-    ...(spec.tasks.length ? spec.tasks.map((t, i) => `- ${check(ctx.taskDone?.(t.id))} 1.${i + 1} ${oneLine(t.title)} (\`${t.folder}\`, agent \`${t.agent}\`)`) : ['- [x] 1.1 Nothing to change']),
+    ...(spec.tasks.length ? spec.tasks.map((t, i) => `- ${check(ctx.taskDone?.(t.id))} 1.${i + 1} ${oneLine(t.title)} (\`${t.folder}\`, agent \`${t.agent}\`${t.phase === 'test' ? ', tests first' : ''})`) : ['- [x] 1.1 Nothing to change']),
     '',
     '## 2. Verification',
     ...(verification.length ? verification : ['- [ ] 2.1 No proofs']),
@@ -91,9 +91,9 @@ export function renderOpenSpec(spec: Spec, ctx: OpenSpecContext = {}): OpenSpecC
   ].join('\n');
 
   // ---- design.md
-  const design = [`# Design: ${oneLine(spec.title)}`, '', '## Approach', oneLine(spec.summary || spec.why || spec.title), '', '## Tasks'];
+  const design = [`# Design: ${oneLine(spec.title)}`, '', ...(spec.cause ? ['## Cause', spec.cause.trim(), ''] : []), '## Approach', oneLine(spec.summary || spec.why || spec.title), '', '## Tasks'];
   spec.tasks.forEach((t, i) => {
-    design.push('', `### 1.${i + 1} ${oneLine(t.title)}`, `Folder \`${t.folder}\`, agent \`${t.agent}\`${t.size ? `, ${t.size}` : ''}.`, '', t.instructions.trim());
+    design.push('', `### 1.${i + 1} ${oneLine(t.title)}`, `Folder \`${t.folder}\`, agent \`${t.agent}\`${t.size ? `, ${t.size}` : ''}${t.phase === 'test' ? ', tests first: the required tests are written and must fail before the change' : ''}.`, '', t.instructions.trim());
     if (t.files?.length) {
       design.push('', 'Files:', ...t.files.map((f) => `- \`${f.path}\`${f.lines ? ` (lines ${f.lines})` : ''}${f.new ? ' (new)' : ''}${f.why ? `: ${oneLine(f.why)}` : ''}`));
     }

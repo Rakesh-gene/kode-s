@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
-import type { AgentProfile, Effort } from '../core/types';
-import { EFFORTS, FIXED_ROLE_AGENTS } from '../core/types';
+import type { AgentProfile, AgentTool, Effort } from '../core/types';
+import { AGENT_TOOL_TEXT, AGENT_TOOLS, EFFORTS, FIXED_ROLE_AGENTS, ROLE_PURPOSE } from '../core/types';
 import { validateAgent, validateAgentName } from '../core/kodespace';
 import { recordTraffic } from './featurePanel';
 import type { KodespaceService } from './kodespaceService';
@@ -16,10 +16,19 @@ export interface AgentForm {
   instructions?: string;
   budgetUsd?: string;
   timeoutMinutes?: string;
+  /** Tools beyond the role's own. */
+  tools?: string[];
+  /** MCP servers of the kodespace. */
+  mcp?: string[];
 }
 
 /** Validates a submitted form; returns the profile or a message per field. */
-export function parseAgentForm(form: unknown, previousName: string | undefined, existingNames: string[]): { name: string; profile: AgentProfile } | { errors: Record<string, string> } {
+export function parseAgentForm(
+  form: unknown,
+  previousName: string | undefined,
+  existingNames: string[],
+  mcpServers: string[] = [],
+): { name: string; profile: AgentProfile } | { errors: Record<string, string> } {
   const errors: Record<string, string> = {};
   const o = (form && typeof form === 'object' ? form : {}) as Record<string, unknown>;
   const s = (k: string, max = 20000) => (typeof o[k] === 'string' ? (o[k] as string).slice(0, max) : '');
@@ -43,6 +52,15 @@ export function parseAgentForm(form: unknown, previousName: string | undefined, 
     budget_usd: num('budgetUsd', 'Budget', 0.01),
     timeout_minutes: num('timeoutMinutes', 'Timeout', 1),
   };
+  const list = (k: string) => (Array.isArray(o[k]) ? (o[k] as unknown[]).filter((x): x is string => typeof x === 'string') : []);
+  const tools = list('tools');
+  const unknownTool = tools.find((t) => !AGENT_TOOLS.includes(t as AgentTool));
+  if (unknownTool) errors.tools = `"${unknownTool}" is not a tool Kode-S can give an agent.`;
+  else if (tools.length) profile.tools = tools as AgentTool[];
+  const mcp = list('mcp');
+  const unknownServer = mcp.find((m) => !mcpServers.includes(m));
+  if (unknownServer) errors.tools = `"${unknownServer}" is not an MCP server of this kodespace.`;
+  else if (mcp.length) profile.mcp = mcp;
   if (!profile.model) errors.model = 'Choose a model.';
   else if (!EFFORTS.includes(profile.effort)) errors.effort = `Choose one of ${EFFORTS.join(', ')}.`;
   else {
@@ -112,6 +130,7 @@ export class AgentPanel {
       type: 'state',
       isNew: !this.agentName,
       role: this.agentName && ROLE_AGENTS.includes(this.agentName) ? this.agentName : null,
+      purpose: this.agentName ? (ROLE_PURPOSE[this.agentName] ?? null) : null,
       form: {
         name: this.agentName ?? '',
         model: a?.model ?? d.model,
@@ -120,9 +139,13 @@ export class AgentPanel {
         instructions: a?.instructions ?? '',
         budgetUsd: a?.budget_usd?.toString() ?? '',
         timeoutMinutes: a?.timeout_minutes?.toString() ?? '',
+        tools: a?.tools ?? [],
+        mcp: a?.mcp ?? [],
       },
       models: models ?? null,
       efforts: EFFORTS,
+      tools: AGENT_TOOLS.map((t) => ({ id: t, text: AGENT_TOOL_TEXT[t] })),
+      mcpServers: Object.entries(ks.mcp_servers ?? {}).map(([name, c]) => ({ name, where: c.url ?? [c.command, ...(c.args ?? [])].join(' ') })),
     });
   }
 
@@ -141,7 +164,7 @@ export class AgentPanel {
       }
       if (m.type !== 'save') return false;
       const ks = this.ks.require();
-      const parsed = parseAgentForm(m.form, this.agentName, Object.keys(ks.agents));
+      const parsed = parseAgentForm(m.form, this.agentName, Object.keys(ks.agents), Object.keys(ks.mcp_servers ?? {}));
       if ('errors' in parsed) {
         this.post({ type: 'errors', errors: parsed.errors });
         return false;
@@ -179,6 +202,7 @@ export function html(webview: vscode.Webview, n: string): string {
   .help { font-size: .88em; opacity: .75; margin-top: 2px; } .err { color: var(--vscode-errorForeground); font-size: .9em; margin-top: 2px; }
   input, select, textarea { width: 100%; box-sizing: border-box; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); font: inherit; padding: 5px; }
   textarea { min-height: 7em; resize: vertical; }
+  .check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; margin: 6px 0 0; } .check input { width: auto; }
   #instructions { min-height: 24em; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .row { display: flex; gap: 8px; margin-top: 18px; align-items: center; }
@@ -199,6 +223,11 @@ export function html(webview: vscode.Webview, n: string): string {
 </div>
 <label for="description">Description</label><input id="description" maxlength="500"><div class="help">One line telling the planner what this agent is for, e.g. "frontend UI work".</div>
 <label for="instructions">Instructions</label><textarea id="instructions"></textarea><div class="help">Appended to this agent's system prompt. The folders' own CLAUDE.md and .claude/ settings still apply.</div>
+<label>Tools</label>
+<div class="help">Beyond what the agent's role always has (reading, and in its own folder: editing and the folder's commands). What you give here runs without asking you.</div>
+<div id="tools"></div>
+<div id="mcpBox"><label>MCP servers</label><div id="mcp"></div><div class="help" id="mcpHelp"></div></div>
+<div class="err" id="err-tools"></div>
 <div class="two">
   <div><label for="budgetUsd">Budget per run (USD)</label><input id="budgetUsd" type="number" min="0.01" step="0.5" placeholder="feature budget"><div class="err" id="err-budgetUsd"></div></div>
   <div><label for="timeoutMinutes">Active-time limit per run (minutes)</label><input id="timeoutMinutes" type="number" min="1" placeholder="default setting"><div class="err" id="err-timeoutMinutes"></div></div>
@@ -215,7 +244,7 @@ export function html(webview: vscode.Webview, n: string): string {
   function render() {
     const f = state.form;
     $('title').textContent = state.isNew ? 'New agent' : 'Edit agent: ' + f.name;
-    $('roleNote').textContent = state.role ? 'This agent is used for ' + (state.role === 'planner' ? 'planning specs' : 'diagnosing failed proofs') + '. You can change its model and effort; its name is fixed.' : '';
+    $('roleNote').textContent = state.role ? 'This agent is used for ' + (state.purpose || state.role) + '. You can change its settings; its name is fixed.' : '';
     $('name').value = f.name; $('name').disabled = !!state.role;
     const sel = $('model'); sel.textContent = '';
     const models = state.models || [];
@@ -229,7 +258,14 @@ export function html(webview: vscode.Webview, n: string): string {
     for (const e of state.efforts) eff.append(option(e, e, e === f.effort));
     $('description').value = f.description; $('instructions').value = f.instructions;
     $('budgetUsd').value = f.budgetUsd; $('timeoutMinutes').value = f.timeoutMinutes;
+    const box = (id, value, text, checked) => { const l = document.createElement('label'); l.className = 'check'; const i = document.createElement('input'); i.type = 'checkbox'; i.value = value; i.checked = checked; i.dataset.group = id; const t = document.createElement('span'); const b = document.createElement('b'); b.textContent = value; t.append(b, document.createTextNode(': ' + text)); l.append(i, t); return l; };
+    const tools = $('tools'); tools.textContent = '';
+    for (const t of state.tools) tools.append(box('tools', t.id, t.text, (f.tools || []).includes(t.id)));
+    const mcp = $('mcp'); mcp.textContent = '';
+    for (const m of state.mcpServers) mcp.append(box('mcp', m.name, m.where, (f.mcp || []).includes(m.name)));
+    $('mcpHelp').textContent = state.mcpServers.length ? 'Their tools run without asking. Remove a server from the Agents view.' : 'None yet. Add one with "Add MCP Server" in the Agents view (from the .mcp.json of a folder, or your own).';
   }
+  const checked = (group) => [...document.querySelectorAll('input[data-group="' + group + '"]')].filter((i) => i.checked).map((i) => i.value);
   $('model').addEventListener('change', () => { $('modelOther').hidden = $('model').value !== OTHER; if (!$('modelOther').hidden) $('modelOther').focus(); });
   $('refresh').addEventListener('click', () => vscode.postMessage({ type: 'refreshModels' }));
   $('cancel').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
@@ -237,7 +273,7 @@ export function html(webview: vscode.Webview, n: string): string {
     document.querySelectorAll('.err').forEach((e) => (e.textContent = ''));
     $('saved').textContent = '';
     const model = $('model').value === OTHER ? $('modelOther').value : $('model').value;
-    vscode.postMessage({ type: 'save', form: { name: $('name').value, model, effort: $('effort').value, description: $('description').value, instructions: $('instructions').value, budgetUsd: $('budgetUsd').value, timeoutMinutes: $('timeoutMinutes').value } });
+    vscode.postMessage({ type: 'save', form: { name: $('name').value, model, effort: $('effort').value, description: $('description').value, instructions: $('instructions').value, budgetUsd: $('budgetUsd').value, timeoutMinutes: $('timeoutMinutes').value, tools: checked('tools'), mcp: checked('mcp') } });
   });
   window.addEventListener('message', (ev) => {
     const m = ev.data;

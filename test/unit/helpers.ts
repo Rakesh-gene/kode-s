@@ -64,7 +64,7 @@ export class ScriptedAdapter implements AgentAdapter {
         if (!script) throw new Error(`No script for run ${index}`);
         const r = await script(ctl);
         if (abort.signal.aborted) return { status: 'cancelled', finalMessage: '', costUsd: r.costUsd ?? 0 };
-        return { status: r.status ?? 'completed', finalMessage: r.finalMessage ?? '', costUsd: r.costUsd ?? 0.01, error: r.error };
+        return { status: r.status ?? 'completed', finalMessage: r.finalMessage ?? '', costUsd: r.costUsd ?? 0.01, error: r.error, handoffMessage: r.handoffMessage };
       } catch (err) {
         if (abort.signal.aborted) return { status: 'cancelled', finalMessage: '', costUsd: 0 };
         return { status: 'failed', finalMessage: '', costUsd: 0, error: (err as Error).message };

@@ -34,8 +34,13 @@ The UI layer only reads state and sends user intents. The Coordinator is the onl
 
 - runs tasks in order;
 - records each task run (session ID, status, cost, handoff), so Continue resumes rather than restarting;
+- hands work on: every task, fix and rework records its HANDOFF (`runHandoff`: the last one Claude wrote, also when the finish check sent it back afterwards), and later runs get the record of them, oldest first (`workLog`): tasks all of it, the diagnoser all of it with the user's rework requests, a fix or rework in a new session its folder's part. The user's answers to Claude's questions are kept on the feature (`answers`) and given to tasks, re-plans and new sessions;
 - checks the approval hash before each step;
 - runs proof and repair;
+- holds a finished feature for the user's review (`review: 'pending'`) until they accept it, and runs **rework**: the user's request runs in each of the feature's folders in turn, resuming the session of the newest task, fix or rework there (`repairSession`), then the feature is proven again (automatic repairs are counted per rework round) and waits for review;
+- keeps tasks already done through a re-plan: the planner is told their IDs, and a spec that changes one is sent back;
+- follows the feature's **workflow** (`src/core/workflows.ts`): `resolveWorkflow` merges the kodespace's `workflows` settings over the defaults of the kind (`feature` or `bug`), and the Coordinator takes from it the planner, the default coder, the diagnoser, the number of repair cycles, whether a valid spec is approved automatically (`approveAutomatically`, after planning) and whether finished work is accepted without review (`finishedReview`). With tests first, `implement` runs the spec's `phase: "test"` tasks first, each with a finish check that wants their tests to fail (`FolderChecker.failingFirstCheck`), then `checkFailingFirst` runs the required tests itself and records the result as the feature's `reproduction`: confirmed, or the feature stops until the tests are fixed or the user waives it (`continueWithoutReproduction`). The change tasks get the reproduction in their prompt;
+- gives each run its agent's tools (`agentTools`, from `src/core/agentTools.ts`): `git` and, in read-only runs, `run_command` as Kode-S tools, `web` as the runtime's WebSearch and WebFetch, and the agent's MCP servers with `${env:NAME}` filled in (`resolveMcpServers`; a variable that is not set blocks the run), plus a note in the system prompt that lists them;
 - enforces cost budgets.
 
 It emits typed events (`featureChanged`, `activity`, `runningChanged`) that the UI subscribes to.
@@ -63,6 +68,9 @@ interface AgentAdapter {
     maxBudgetUsd: number;
     timeoutMinutes: number;
     resumeSessionId?: string;
+    tools?: KodesTool[];         // Kode-S's own tools (check, submit_spec, git, run_command)
+    web?: boolean;               // WebSearch and WebFetch, allowed
+    mcpServers?: Record<string, McpServerConfig>; // the agent's MCP servers; their tools are allowed
   }): AgentRun;
 }
 interface AgentRun {
@@ -102,7 +110,9 @@ Kode-S configures the SDK so that only safe or pre-declared actions run without 
 | Run | Permission setup |
 | --- | --- |
 | **Planning, diagnosis** (read-only) | `permissionMode: 'default'`. The `tools` list holds read-only file tools, `AskUserQuestion` and the tool Claude uses to invoke skills (M4 confirms its exact name). There are no edits and no shell, so nothing can change. Questions reach the user. |
-| **Implementation, repair fix** (write) | `permissionMode: 'acceptEdits'`: edits inside the task's folder run without asking. `allowedTools` contains a scoped `Bash(...)` rule for each declared command of that folder. Edits to the other kodespace folders are denied with `Edit(//<folder>/**)` rules, because `acceptEdits` would otherwise auto-approve them as added directories. The deny message tells Claude that folder belongs to its own task. Edits outside the kodespace, other shell commands, web access and MCP tools fall through to `canUseTool`, which means the user. |
+| **Implementation, repair fix, rework** (write) | `permissionMode: 'acceptEdits'`: edits inside the task's folder run without asking. `allowedTools` contains a scoped `Bash(...)` rule for each declared command of that folder. Edits to the other kodespace folders are denied with `Edit(//<folder>/**)` rules, because `acceptEdits` would otherwise auto-approve them as added directories. The deny message tells Claude that folder belongs to its own task. Edits outside the kodespace, other shell commands, web access and MCP tools fall through to `canUseTool`, which means the user. |
+| **Kode-S's own tools and hooks** | Each run can carry tools Kode-S serves itself, as the in-process MCP server `kodes` (`createSdkMcpServer`, always loaded): planning gets `submit_spec` (Kode-S checks the spec at once and answers with what it can't approve), tasks, fixes and reworks get `check` (runs one of the folder's declared commands through the `CommandRunner` and `ProofChecker`, and returns the required tests' statuses and only the error lines and last lines of the output). `canUseTool` allows exactly the run's own `mcp__kodes__*` tools; other MCP tools still ask. Tasks, fixes and reworks also get a `Stop` hook, the **finish check**: it runs the folder's verify commands and required tests and, when they fail, blocks with the failures so Claude keeps working in the same session (at most `kodeS.finishChecks` times, then the proof decides). A `PreToolUse` hook on `Bash` refuses shell file edits and declared commands wrapped in pipes or chains, with what to use instead; anything else goes on to the rules and the user as before. See `src/core/selfCheck.ts`. |
+| **Agent tools** | An agent's `tools` and `mcp` (see [concepts.md](concepts.md#agent-tools-and-mcp-servers)). `git` and `run_command` are Kode-S tools in the `kodes` server, allowed like the others. `web` adds `WebSearch` and `WebFetch` to `tools` (read-only and chat runs) and to `allowedTools`. The agent's MCP servers go into `mcpServers` next to `kodes`, and `canUseTool` allows the tools of those servers (`mcp__<server>__*`) without asking; any other MCP tool still asks. |
 | **Chat** | `permissionMode: 'default'`. Read-only by default: the `tools` list is the planning one. **Allow commands** adds `Bash`, with a scoped `Bash(...)` rule for each declared command of the working folder; other commands ask. **Allow edits** adds the edit tools with no allow rule, so every edit, in any kodespace folder, asks the user (the request says "a chat edit: you approve every edit", or that it is outside the kodespace folders). There is no edit guard hook: a chat is not confined to one folder. |
 | **Always** | `disallowedTools` contains deny rules for Kode-S's storage directory (`Read(//<storage>/**)`, `Edit(//<storage>/**)`). Kode-S sets `permissionMode` explicitly on every run, and never uses `bypassPermissions`, `auto` or `dontAsk`. |
 
@@ -146,7 +156,7 @@ Each kodespace has its own directory under `context.globalStorageUri`, outside t
 <globalStorage>/kodespaces/<name>-<4 hex>/
   .opened                          when it was last opened (sorts Open Kodespace)
   .lock                            {pid} of the extension host that has it open
-  kodespace.yaml                   folders, aliases, agent profiles
+  kodespace.yaml                   folders, aliases, agent profiles, workflows, MCP servers
   setup/<alias>.yaml               reviewed folder setups
   features/<id>/feature.json       status, progress, task runs (session ID, cost, handoff), proofs, repairs
   features/<id>/spec.json          the spec (user-editable)

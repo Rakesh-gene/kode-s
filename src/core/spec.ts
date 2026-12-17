@@ -83,6 +83,7 @@ export function normalizeSpec(raw: Record<string, unknown>): Spec {
     title: str(raw.title),
     ...(raw.why !== undefined && str(raw.why).trim() ? { why: str(raw.why).trim() } : {}),
     summary: raw.summary === undefined ? undefined : str(raw.summary),
+    ...(raw.cause !== undefined && raw.cause !== null && str(raw.cause).trim() ? { cause: str(raw.cause).trim() } : {}),
     criteria: arr(raw.criteria).map(criterion),
     tasks: arr(raw.tasks).map((t, i) => {
       const task: SpecTask = {
@@ -104,6 +105,7 @@ export function normalizeSpec(raw: Record<string, unknown>): Spec {
         .filter((f) => f.path && !isContextOnlyFile(f.path));
       if (files.length) task.files = files;
       if (t.size === 'small' || t.size === 'medium' || t.size === 'large') task.size = t.size;
+      if (['test', 'tests', 'reproduce'].includes(str(t.phase).trim().toLowerCase())) task.phase = 'test';
       return task;
     }),
     proofs: arr(raw.proofs).map((p) => ({
@@ -234,9 +236,15 @@ export function openSpecProblems(spec: Spec): string[] {
   return errors;
 }
 
-/** How a feature is checked: with proof (the default) or implemented without proof. */
+/** How a feature is checked: with proof (the default) or implemented without proof, and what its workflow asks of the spec. */
 export interface ProofOptions {
   skipProof?: boolean;
+  /** The workflow writes the required tests first, and they must fail before the change (bound by the approval). */
+  testsFirst?: boolean;
+  /** A bug fix: the spec must say what causes the bug. */
+  bug?: boolean;
+  /** The workflow's diagnoser, whose settings the approval binds (default "diagnoser"). */
+  diagnoser?: string;
 }
 
 export const NO_PROOF_IN_SPEC = 'This feature is implemented without proof: leave "proofs" empty and leave out "setup".';
@@ -249,12 +257,20 @@ export function withoutProofs(spec: Spec): Spec {
 
 /** Problems that keep a spec from being approved. Empty means valid. */
 export function validateSpec(spec: Spec, ks: Kodespace, currentSetups: Record<string, FolderSetup | undefined>, opts: ProofOptions = {}): string[] {
-  if (opts.skipProof) return validateUnprovenSpec(spec, ks);
+  if (opts.skipProof) return validateUnprovenSpec(spec, ks, opts);
   const errors: string[] = validateSpecCommands(spec, ks, currentSetups);
   // Proofs may use the folder's commands and the ones this spec adds.
   const setups = effectiveSetups(spec, currentSetups);
   const critIds = new Set(spec.criteria.map((c) => c.id).filter(Boolean));
-  errors.push(...specContentProblems(spec, ks));
+  errors.push(...specContentProblems(spec, ks, opts));
+  if (opts.testsFirst) {
+    for (const t of spec.tasks.filter((x) => x.phase === 'test')) {
+      if (!spec.proofs.some((p) => p.folder === t.folder)) errors.push(`Task ${t.id} writes the tests first ("phase": "test"), but no proof in "${t.folder}" requires tests.`);
+    }
+    if (spec.tasks.length && spec.tasks.every((t) => t.phase === 'test')) {
+      errors.push('Every task only writes tests ("phase": "test"). Add the task that makes the change, so the tests can pass after it.');
+    }
+  }
 
   for (const p of spec.proofs) {
     const where = `The proof for ${p.criterion || '(no criterion)'}`;
@@ -288,18 +304,19 @@ export function validateSpec(spec: Spec, ks: Kodespace, currentSetups: Record<st
 }
 
 /** Without proof, folders need no setup: the spec only has to be complete and have no proofs. */
-function validateUnprovenSpec(spec: Spec, ks: Kodespace): string[] {
-  const errors = specContentProblems(spec, ks);
+function validateUnprovenSpec(spec: Spec, ks: Kodespace, opts: ProofOptions = {}): string[] {
+  const errors = specContentProblems(spec, ks, opts);
   if (spec.proofs.length || spec.setup?.length) errors.push(NO_PROOF_IN_SPEC);
   return errors;
 }
 
-/** What every spec needs, proven or not: a title, criteria, tasks, OpenSpec shape, known folders and agents. */
-function specContentProblems(spec: Spec, ks: Kodespace): string[] {
+/** What every spec needs, proven or not: a title, criteria, tasks, OpenSpec shape, known folders and agents (and a bug's cause). */
+function specContentProblems(spec: Spec, ks: Kodespace, opts: ProofOptions = {}): string[] {
   const errors: string[] = [];
   if (!spec.title.trim()) errors.push('The spec has no title.');
   if (spec.criteria.length === 0) errors.push('The spec has no acceptance criteria.');
   if (spec.tasks.length === 0) errors.push('The spec has no tasks.');
+  if (opts.bug && spec.tasks.length && !spec.cause?.trim()) errors.push('Say what causes the bug in "cause": the files and lines, and why the code does the wrong thing.');
 
   errors.push(...openSpecProblems(spec));
   const critIds = new Set<string>();
@@ -376,6 +393,28 @@ export function inventoryProblems(spec: Spec, inventories: Record<string, Folder
   return problems;
 }
 
+/**
+ * With tests first, a required test that a folder doesn't have yet must be written by a task with
+ * "phase": "test" in that folder: Kode-S runs those tasks first and checks their tests fail before
+ * the change. Checked against the folder's test inventory, when Kode-S knows it.
+ */
+export function testsFirstProblems(spec: Spec, inventories: Record<string, FolderInventory | undefined>): string[] {
+  const problems: string[] = [];
+  for (const p of spec.proofs) {
+    if (spec.tasks.some((t) => t.folder === p.folder && t.phase === 'test')) continue;
+    const inv = inventories[p.folder];
+    if (!inv || !inventoryKnows(inv, p.command)) continue;
+    for (const id of p.tests) {
+      if (!knownTest(inv, p.command, id)) {
+        problems.push(
+          `The proof for ${p.criterion} names the test "${id}", which folder "${p.folder}" doesn't have yet. The tests come first here: add a task with "phase": "test" in "${p.folder}" that writes it before the change, so Kode-S can check that it fails first.`,
+        );
+      }
+    }
+  }
+  return problems;
+}
+
 /** Folders a spec touches: task folders plus proof folders, in first-use order. */
 export function specFolders(spec: Spec): string[] {
   return [...new Set([...spec.tasks.map((t) => t.folder), ...spec.proofs.map((p) => p.folder)])];
@@ -388,11 +427,22 @@ export function specFolders(spec: Spec): string[] {
  */
 export function approvalHash(spec: Spec, ks: Kodespace, setups: Record<string, FolderSetup | undefined>, opts: ProofOptions = {}): string {
   const folders = specFolders(spec);
-  const agentNames = [...new Set([...spec.tasks.map((t) => t.agent), 'diagnoser'])].sort();
+  const agentNames = [...new Set([...spec.tasks.map((t) => t.agent), opts.diagnoser ?? 'diagnoser'])].sort();
   const agents: Record<string, AgentProfile | null> = {};
   for (const a of agentNames) agents[a] = ks.agents[a] ?? null;
   const setupPart: Record<string, unknown> = {};
   for (const f of folders.sort()) setupPart[f] = { path: ks.folders[f]?.path ?? null, setup: setups[f] ?? null };
-  // Added only when proof is off, so approvals of proven features keep their hashes.
-  return sha256(stableStringify({ spec, setups: setupPart, agents, ...(opts.skipProof ? { proof: false } : {}) }));
+  // The MCP servers those agents use: a changed server changes what the agents can do.
+  const servers = [...new Set(agentNames.flatMap((a) => ks.agents[a]?.mcp ?? []))].sort();
+  // Each part is added only when it is not the default, so approvals made before it existed keep their hashes.
+  return sha256(
+    stableStringify({
+      spec,
+      setups: setupPart,
+      agents,
+      ...(opts.skipProof ? { proof: false } : {}),
+      ...(opts.testsFirst && !opts.skipProof ? { testsFirst: true } : {}),
+      ...(servers.length ? { mcp: Object.fromEntries(servers.map((m) => [m, ks.mcp_servers?.[m] ?? null])) } : {}),
+    }),
+  );
 }

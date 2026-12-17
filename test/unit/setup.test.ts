@@ -94,7 +94,7 @@ describe('Kodespace and Store', () => {
     const added = addFolder(ks, outside, 'api');
     ks = added.kodespace;
     expect(Object.keys(ks.folders)).toHaveLength(2);
-    expect(Object.keys(ks.agents).sort()).toEqual(['assistant', 'coder', 'diagnoser', 'planner']);
+    expect(Object.keys(ks.agents).sort()).toEqual(['assistant', 'coder', 'diagnoser', 'investigator', 'planner']);
     await store.writeKodespace(ks);
     await store.writeSetup('api', { commands: { t: { run: ['node', '-v'] } }, verify: [] });
     expect(await store.readKodespace()).toEqual(ks);
@@ -130,11 +130,19 @@ describe('Kodespace and Store', () => {
     expect(createKodespace('k', [], { ...defaults, effort: 'low' }).agents.assistant.effort).toBe('low');
   });
 
-  it('the planner, diagnoser and assistant keep their names, can not be deleted and are not offered for tasks', () => {
-    const ks = createKodespace('k', [], defaults);
+  it('the role agents keep their names and can not be deleted; neither can an agent a workflow uses', () => {
+    let ks = createKodespace('k', [], defaults);
     expect(agentDeleteBlocker(ks, 'assistant', [])).toBe('"assistant" is used for chats.');
     expect(agentDeleteBlocker(ks, 'planner', [])).toBe('"planner" is used for planning.');
+    expect(agentDeleteBlocker(ks, 'investigator', [])).toBe('"investigator" is used for investigating bugs.');
+    // Both built-in workflows give their tasks to "coder" by default.
+    expect(agentDeleteBlocker(ks, 'coder', [])).toBe('"coder" is used by the workflows feature (coder), bug (coder).');
+    ks = upsertAgent(ks, 'dev', { model: 'm', effort: 'high' });
+    ks = { ...ks, workflows: { feature: { coder: 'dev' }, bug: { coder: 'dev' } } };
     expect(agentDeleteBlocker(ks, 'coder', [])).toBeUndefined();
+    expect(agentDeleteBlocker(ks, 'dev', [])).toMatch(/used by the workflows/);
+    // Renaming it would leave the workflows without their agent.
+    expect(() => upsertAgent(ks, 'dev2', ks.agents.dev, 'dev')).toThrow(/Change the workflow first/);
   });
 
   it('adds, edits and deletes agents; an agent used by a spec cannot be deleted', () => {

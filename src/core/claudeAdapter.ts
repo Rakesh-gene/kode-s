@@ -1,9 +1,11 @@
 import * as path from 'node:path';
-import type { CanUseTool, HookCallback, Options, PermissionResult, Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentAdapter, AgentEvent, AgentRequest, AgentRun, AgentRunResult, AgentRunSpec, Decision, Question } from './agent';
+import type { CanUseTool, HookCallback, HookCallbackMatcher, McpSdkServerConfigWithInstance, Options, PermissionResult, Query, SDKMessage, createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+// Named imports keep the bundle small: the z namespace object pulls every zod locale into it.
+import { array as zArray, enum as zEnum, record as zRecord, string as zString, unknown as zUnknown, type ZodType } from 'zod';
+import { KODES_SERVER, kodesToolName, type AgentAdapter, type AgentEvent, type AgentRequest, type AgentRun, type AgentRunResult, type AgentRunSpec, type Decision, type KodesTool, type Question } from './agent';
 import { childEnv, gatewayHost, keySourceAllowed, mapModel } from './credentials';
 import { networkAdvice, networkProblem, describeChoice, type NetworkSetup, type NetworkTarget, type ProxyChoice } from './network';
-import type { RunUsage } from './types';
+import type { McpServerConfig, RunUsage } from './types';
 import { AsyncQueue, isInside } from './util';
 
 /** Token counts as the API reports them on assistant and result messages. */
@@ -28,6 +30,8 @@ export interface ClaudeAdapterConfig {
   claudeExecutable?: () => string | undefined | Promise<string | undefined>;
   /** Replaced by recorded streams in tests. Defaults to the SDK's query(). */
   queryFn?: QueryFn;
+  /** Builds Kode-S's MCP server in tests. Defaults to the SDK's own. */
+  sdk?: Pick<SdkModule, 'createSdkMcpServer' | 'tool'>;
   log?: (line: string) => void;
   baseEnv?: NodeJS.ProcessEnv;
   /** The proxy for the runtime process (see network.ts). Without it, the environment is passed on as it is. */
@@ -37,13 +41,71 @@ export interface ClaudeAdapterConfig {
 /** Read-only runs: file reading, questions and skills. No edits and no shell. */
 export const READ_ONLY_TOOLS = ['Read', 'Glob', 'Grep', 'AskUserQuestion', 'Skill'];
 export const EDIT_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+/** Web access, for an agent given the `web` tool. */
+export const WEB_TOOLS = ['WebSearch', 'WebFetch'];
 
-let sdkPromise: Promise<{ query: QueryFn }> | undefined;
+/** Whether a tool belongs to one of the run's own MCP servers (the agent was given them: they don't ask). */
+export function isGrantedMcpTool(toolName: string, servers: Record<string, unknown> | undefined): boolean {
+  return !!servers && Object.keys(servers).some((s) => toolName.startsWith(`mcp__${s}__`));
+}
+
+/** The parts of the SDK Kode-S uses. */
+export interface SdkModule {
+  query: QueryFn;
+  createSdkMcpServer: typeof createSdkMcpServer;
+  tool: typeof tool;
+}
+
+let sdkPromise: Promise<SdkModule> | undefined;
 /** The SDK is ESM-only; load it lazily with a real dynamic import (not rewritten to require by the bundler). */
-export function loadSdk(): Promise<{ query: QueryFn }> {
-  sdkPromise ??= (new Function('s', 'return import(s)') as (s: string) => Promise<{ query: QueryFn }>)('@anthropic-ai/claude-agent-sdk');
+export function loadSdk(): Promise<SdkModule> {
+  sdkPromise ??= (new Function('s', 'return import(s)') as (s: string) => Promise<SdkModule>)('@anthropic-ai/claude-agent-sdk');
   return sdkPromise;
 }
+
+/** A Kode-S tool's parameters as the zod shape the SDK's tool() takes. */
+export function toolShape(params: KodesTool['params']): Record<string, ZodType> {
+  const shape: Record<string, ZodType> = {};
+  for (const [name, p] of Object.entries(params)) {
+    let t: ZodType =
+      p.type === 'string[]'
+        ? zArray(zString())
+        : p.type === 'object'
+          ? zRecord(zString(), zUnknown())
+          : p.values?.length
+            ? zEnum(p.values as [string, ...string[]])
+            : zString();
+    t = t.describe(p.description);
+    shape[name] = p.optional ? t.optional() : t;
+  }
+  return shape;
+}
+
+/**
+ * Kode-S's tools for one run, as an in-process MCP server. Its tools are always loaded (never
+ * deferred behind tool search), and a tool that throws reports the error to Claude.
+ */
+export function kodesMcpServer(tools: readonly KodesTool[], sdk: Pick<SdkModule, 'createSdkMcpServer' | 'tool'>): McpSdkServerConfigWithInstance {
+  return sdk.createSdkMcpServer({
+    name: KODES_SERVER,
+    version: '1.0.0',
+    alwaysLoad: true,
+    tools: tools.map((t) =>
+      sdk.tool(t.name, t.description, toolShape(t.params), async (args, extra) => {
+        const signal = (extra as { signal?: AbortSignal } | undefined)?.signal ?? new AbortController().signal;
+        try {
+          const r = await t.run(args as Record<string, unknown>, signal);
+          return { content: [{ type: 'text' as const, text: r.text }], isError: !!r.isError };
+        } catch (err) {
+          return { content: [{ type: 'text' as const, text: `Kode-S could not run ${t.name}: ${(err as Error).message}` }], isError: true };
+        }
+      }),
+    ),
+  });
+}
+
+/** Whether a tool is one of Kode-S's own (they never ask the user). */
+export const isKodesTool = (toolName: string): boolean => toolName.startsWith(kodesToolName(''));
 
 /** `C:\a\b` → `//c/a/b`, `/a/b` → `//a/b`: the absolute-path form of permission rules. */
 export function ruleRoot(p: string): string {
@@ -67,7 +129,11 @@ const OTHER_FOLDER_MESSAGE = (folder: string) =>
   `${folder} belongs to another task in this kodespace. Only edit files in your own task folder; describe needed changes there in your HANDOFF instead.`;
 
 /** Builds the SDK options for one run. Exported for adapter tests. */
-export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extras: { abortController: AbortController; canUseTool: CanUseTool; exe?: string; netEnv?: Record<string, string> }): Options {
+export function buildOptions(
+  spec: AgentRunSpec,
+  cfg: ClaudeAdapterConfig,
+  extras: { abortController: AbortController; canUseTool: CanUseTool; exe?: string; netEnv?: Record<string, string>; mcpServer?: McpSdkServerConfigWithInstance },
+): Options {
   const cred = cfg.credentialEnv();
   if (!cred) throw new Error('No credentials are configured.');
   const storage = ruleRoot(cfg.storageDir);
@@ -93,21 +159,30 @@ export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extra
   if (Number.isFinite(spec.maxBudgetUsd)) options.maxBudgetUsd = spec.maxBudgetUsd;
   if (spec.resumeSessionId) options.resume = spec.resumeSessionId;
   if (extras.exe) options.pathToClaudeCodeExecutable = extras.exe;
+  // Kode-S's own tools, and the MCP servers the agent was given. Their tools are allowed in
+  // canUseTool rather than in allowedTools, where a bare MCP tool name makes the SDK warn that
+  // canUseTool is bypassed.
+  const servers: NonNullable<Options['mcpServers']> = {};
+  for (const [name, cfg] of Object.entries(spec.mcpServers ?? {})) if (name !== KODES_SERVER) servers[name] = sdkMcpServer(cfg);
+  if (extras.mcpServer) servers[KODES_SERVER] = extras.mcpServer;
+  if (Object.keys(servers).length) options.mcpServers = servers;
+  const preToolUse: HookCallbackMatcher[] = [];
+  const web = spec.web ? WEB_TOOLS : [];
 
   if (spec.mode === 'read-only') {
     options.permissionMode = 'default';
-    options.tools = [...READ_ONLY_TOOLS];
-    options.allowedTools = ['Read', 'Glob', 'Grep', 'Skill'];
+    options.tools = [...READ_ONLY_TOOLS, ...web];
+    options.allowedTools = ['Read', 'Glob', 'Grep', 'Skill', ...web];
   } else if (spec.mode === 'chat') {
     // A chat reads freely. Commands and edits are only available when the user allowed them,
     // and then every edit, and every command that is not declared, asks the user.
     const access = spec.chatAccess ?? { commands: false, edits: false };
     options.permissionMode = 'default';
-    options.tools = [...READ_ONLY_TOOLS, ...(access.commands ? ['Bash'] : []), ...(access.edits ? EDIT_TOOLS : [])];
-    options.allowedTools = ['Read', 'Glob', 'Grep', 'Skill', ...(access.commands ? spec.allowedCommands.map(bashRule) : [])];
+    options.tools = [...READ_ONLY_TOOLS, ...web, ...(access.commands ? ['Bash'] : []), ...(access.edits ? EDIT_TOOLS : [])];
+    options.allowedTools = ['Read', 'Glob', 'Grep', 'Skill', ...web, ...(access.commands ? spec.allowedCommands.map(bashRule) : [])];
   } else {
     options.permissionMode = 'acceptEdits';
-    options.allowedTools = spec.allowedCommands.map(bashRule);
+    options.allowedTools = [...spec.allowedCommands.map(bashRule), ...web];
     // acceptEdits would auto-approve edits in added directories, so the other folders are denied.
     for (const other of spec.otherFolders) disallowed.push(`Edit(${ruleRoot(other)}/**)`);
     const guard: HookCallback = async (input) => {
@@ -121,9 +196,44 @@ export function buildOptions(spec: AgentRunSpec, cfg: ClaudeAdapterConfig, extra
         hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: OTHER_FOLDER_MESSAGE(other) },
       };
     };
-    options.hooks = { PreToolUse: [{ matcher: EDIT_TOOLS.join('|'), hooks: [guard] }] };
+    preToolUse.push({ matcher: EDIT_TOOLS.join('|'), hooks: [guard] });
   }
+
+  // Bash commands Kode-S steers elsewhere (shell edits, wrapped declared commands) are refused
+  // with what to do instead, before the user is asked.
+  const guardCommand = spec.guardCommand;
+  if (guardCommand) {
+    const bashGuard: HookCallback = async (input) => {
+      const command = String((input as { tool_input?: { command?: unknown } }).tool_input?.command ?? '');
+      const why = command ? guardCommand(command) : undefined;
+      return why ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } } : {};
+    };
+    preToolUse.push({ matcher: 'Bash', hooks: [bashGuard] });
+  }
+  const hooks: NonNullable<Options['hooks']> = {};
+  if (preToolUse.length) hooks.PreToolUse = preToolUse;
+
+  // The finish check: when Claude is about to finish, Kode-S's checks may send it back to work.
+  const beforeFinish = spec.beforeFinish;
+  if (beforeFinish) {
+    const stop: HookCallback = async (_input, _id, { signal }) => {
+      try {
+        const text = await beforeFinish(signal);
+        return text ? { decision: 'block', reason: text } : {};
+      } catch {
+        return {};
+      }
+    };
+    hooks.Stop = [{ hooks: [stop], timeout: spec.beforeFinishTimeoutSeconds ?? 1800 }];
+  }
+  if (Object.keys(hooks).length) options.hooks = hooks;
   return options;
+}
+
+/** An MCP server from the kodespace in the shape the SDK takes. */
+function sdkMcpServer(cfg: McpServerConfig): NonNullable<Options['mcpServers']>[string] {
+  if (cfg.type === 'http' || cfg.type === 'sse') return { type: cfg.type, url: cfg.url ?? '', ...(cfg.headers ? { headers: cfg.headers } : {}) };
+  return { type: 'stdio', command: cfg.command ?? '', ...(cfg.args ? { args: cfg.args } : {}), ...(cfg.env ? { env: cfg.env } : {}) };
 }
 
 function permissionReason(toolName: string, input: Record<string, unknown>, spec: AgentRunSpec, blockedPath?: string, decisionReason?: string): string {
@@ -170,6 +280,8 @@ export class ClaudeAdapter implements AgentAdapter {
     let cancelled = false;
 
     const canUseTool: CanUseTool = async (toolName, input, options) => {
+      if (isKodesTool(toolName) && spec.tools?.some((t) => kodesToolName(t.name) === toolName)) return { behavior: 'allow', updatedInput: input };
+      if (isGrantedMcpTool(toolName, spec.mcpServers)) return { behavior: 'allow', updatedInput: input };
       const id = `r${++requestCounter}-${Date.now().toString(36)}`;
       const isQuestion = toolName === 'AskUserQuestion';
       const req: AgentRequest = isQuestion
@@ -206,13 +318,18 @@ export class ClaudeAdapter implements AgentAdapter {
       let costUsd = 0;
       let finalMessage = '';
       let lastText = '';
+      // The main agent's last message with a HANDOFF: line. The finish check can send Claude back
+      // after it, and the final message then only covers the fix.
+      let handoffText: string | undefined;
+      const withHandoff = (r: AgentRunResult): AgentRunResult => (handoffText && handoffText !== r.finalMessage && !r.finalMessage.includes('HANDOFF:') ? { ...r, handoffMessage: handoffText } : r);
       let error: string | undefined;
       let net: NetworkSetup | undefined;
       // A failure caused by the network says which proxy was used and what to change.
       const explain = (err: string, detail = '') => withNetworkAdvice(err, detail, net?.choice, net?.target);
       try {
         net = await this.networkSetup();
-        const options = buildOptions(spec, this.cfg, { abortController, canUseTool, exe: await this.cfg.claudeExecutable?.(), netEnv: net.env });
+        const mcpServer = spec.tools?.length ? kodesMcpServer(spec.tools, this.cfg.sdk ?? (await loadSdk())) : undefined;
+        const options = buildOptions(spec, this.cfg, { abortController, canUseTool, exe: await this.cfg.claudeExecutable?.(), netEnv: net.env, mcpServer });
         const query = await this.queryFn();
         const q = query({ prompt: spec.prompt, options });
         for await (const msg of q as AsyncIterable<SDKMessage>) {
@@ -244,6 +361,7 @@ export class ClaudeAdapter implements AgentAdapter {
               for (const block of (am.message?.content ?? []) as { type: string; text?: string; id?: string; name?: string; input?: unknown }[]) {
                 if (block.type === 'text' && block.text) {
                   lastText = block.text;
+                  if (!am.parent_tool_use_id && block.text.includes('HANDOFF:')) handoffText = block.text;
                   events.push({ type: 'text', text: block.text });
                 } else if (block.type === 'tool_use') {
                   const name = block.name ?? '';
@@ -288,11 +406,11 @@ export class ClaudeAdapter implements AgentAdapter {
                 }
                 events.close();
                 requests.close();
-                return { status: 'completed', finalMessage, costUsd };
+                return withHandoff({ status: 'completed', finalMessage, costUsd });
               }
               events.close();
               requests.close();
-              if (r.subtype === 'error_max_budget_usd') return { status: 'budget', finalMessage: lastText, costUsd, error: 'The run reached its cost limit.' };
+              if (r.subtype === 'error_max_budget_usd') return withHandoff({ status: 'budget', finalMessage: lastText, costUsd, error: 'The run reached its cost limit.' });
               return { status: 'failed', finalMessage: lastText, costUsd, error: explain(error ?? r.errors?.join('; ') ?? r.subtype, `${r.errors?.join('; ') ?? ''} ${lastText}`) };
             }
             default:

@@ -12,8 +12,8 @@ import { Coordinator, folderClaudeConfig, type ActivityEntry } from './core/coor
 import { ProofChecker } from './core/proofChecker';
 import { Redactor } from './core/redact';
 import { Store, writeOpenSpecChange } from './core/store';
-import type { AgentProfile, Feature, Spec } from './core/types';
-import { ACTIVE_STATUSES } from './core/types';
+import type { AgentProfile, Feature, McpServerConfig, Spec, Workflow } from './core/types';
+import { ACTIVE_STATUSES, awaitingReview } from './core/types';
 import { AgentPanel } from './ui/agentPanel';
 import { ChatPanel, type ChatPanelDeps } from './ui/chatPanel';
 import { CredentialService } from './ui/credentials';
@@ -23,7 +23,9 @@ import { KodespaceService } from './ui/kodespaceService';
 import { KodespaceRegistry } from './core/kodespaceRegistry';
 import { RequestUi } from './ui/requests';
 import { SetupPanel } from './ui/setupPanel';
-import { AgentsTree, ChatsTree, FeaturesTree, FoldersTree, RequestsTree, progressText } from './ui/trees';
+import { AgentsTree, ChatsTree, FeaturesTree, FoldersTree, RequestsTree, WorkflowsTree, progressText } from './ui/trees';
+import { WorkflowPanel } from './ui/workflowPanel';
+import { featureWorkflow, workflowNames } from './core/workflows';
 import { Log, Ui } from './ui/ui';
 
 /** What activate() returns. Integration tests use it to script the agent and inspect state. */
@@ -39,7 +41,7 @@ export interface KodeSApi {
   storageDir: string;
   webviewTraffic: string[];
   claudeAdapter: ClaudeAdapter;
-  trees: { folders: FoldersTree; agents: AgentsTree; features: FeaturesTree; chats: ChatsTree; requests: RequestsTree };
+  trees: { folders: FoldersTree; agents: AgentsTree; workflows: WorkflowsTree; features: FeaturesTree; chats: ChatsTree; requests: RequestsTree };
   decorations: GitDecorations;
   statusText(): { main: string; bell: string | undefined; tooltip: string | undefined };
   setAdapter(adapter: AgentAdapter): void;
@@ -54,6 +56,7 @@ export interface KodeSApi {
     draftChat(): PanelHandle | undefined;
     chat(id: string): PanelHandle | undefined;
     agent(name?: string): PanelHandle | undefined;
+    workflow(name?: string): PanelHandle | undefined;
     setup(alias: string): PanelHandle | undefined;
   };
 }
@@ -191,6 +194,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       featureBudgetUsd: config().get<number>('featureBudgetUsd', 10),
       taskTimeoutMinutes: config().get<number>('taskTimeoutMinutes', 60),
       maxRepairCycles: config().get<number>('maxRepairCycles', 3),
+      finishChecks: config().get<number>('finishChecks', 2),
     }),
     log: (l) => log.line(l),
     // A chat that can run commands or edit files keeps features from starting until it has answered.
@@ -217,6 +221,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     adapter: () => coordinator.adapter,
     specs: allSpecs,
     legacyDirs,
+    // Unfinished work that follows a workflow keeps it from being deleted.
+    workflowInUse: async (name) => (await coordinator.listFeatures()).filter((f) => f.workflow === name && f.status !== 'cancelled' && !(f.review === 'accepted' && (f.status === 'passed' || f.status === 'implemented'))).length,
     beforeSwitch: () => {
       coordinator.assertIdle();
       chatsRef?.assertIdle();
@@ -226,6 +232,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       ChatPanel.closeAll();
       SetupPanel.closeAll();
       AgentPanel.closeAll();
+      WorkflowPanel.closeAll();
       // recover() marks features left mid-work as interrupted, as at start-up.
       await coordinator.reset();
       chatsRef?.reset();
@@ -246,6 +253,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     saveKodespace: (ks) => kodespace.save(ks),
     knownModels: () => coordinator.knownModelIds(),
     resolveModel: (m) => coordinator.resolveModel(m),
+    runner,
     log: (l) => log.line(l),
   });
   chatsRef = chats;
@@ -271,15 +279,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   );
   const foldersTree = new FoldersTree(kodespace, decorations);
   const agentsTree = new AgentsTree(kodespace, allSpecs);
-  const featuresTree = new FeaturesTree(coordinator);
+  const workflowsTree = new WorkflowsTree(kodespace);
+  const featuresTree = new FeaturesTree(coordinator, () => kodespace.current);
   const chatsTree = new ChatsTree(chats);
   const requestsTree = new RequestsTree(coordinator);
   const foldersView = vscode.window.createTreeView('kodeS.folders', { treeDataProvider: foldersTree });
   const agentsView = vscode.window.createTreeView('kodeS.agents', { treeDataProvider: agentsTree });
+  const workflowsView = vscode.window.createTreeView('kodeS.workflows', { treeDataProvider: workflowsTree });
   const featuresView = vscode.window.createTreeView('kodeS.features', { treeDataProvider: featuresTree });
   const chatsView = vscode.window.createTreeView('kodeS.chats', { treeDataProvider: chatsTree });
   const requestsView = vscode.window.createTreeView('kodeS.requests', { treeDataProvider: requestsTree });
-  context.subscriptions.push(foldersTree, foldersView, agentsView, featuresView, chatsView, requestsView);
+  context.subscriptions.push(foldersTree, foldersView, agentsView, workflowsView, featuresView, chatsView, requestsView);
   const requests = new RequestUi(coordinator, ui, context);
 
   const setTitle = () => {
@@ -342,6 +352,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       setTitle();
       foldersTree.refresh();
       agentsTree.refresh();
+      workflowsTree.refresh();
+      featuresTree.refresh();
       void coordinator.specChangedAll();
       FeaturePanel.refreshAll();
       // A chat's pickers show its agent's model and effort, which may just have changed.
@@ -415,8 +427,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       void (warn ? ui.warn(msg, 'Open') : ui.info(msg, 'Open')).then((c) => c === 'Open' && vscode.commands.executeCommand('kodeS.openFeature', f.id));
     void coordinator.readSpec(f.id).then(({ spec }) => {
       const title = spec?.title ?? f.description.slice(0, 50);
-      if (f.status === 'awaiting-approval' && prev === 'planning') open(`Spec ready: ${title}`);
-      else if (f.status === 'passed') open(`Passed: ${title}`);
+      // A workflow without approval approves the spec itself, unless it adds commands to folder setups.
+      if (f.status === 'awaiting-approval' && prev === 'planning' && (featureWorkflow(kodespace.current, f).approval || !!spec?.setup?.length)) open(`Spec ready: ${title}`);
+      else if (f.status === 'passed') open(f.review === 'pending' ? `Passed: ${title}. Review it, then accept it or ask for rework.` : `Passed: ${title}`);
+      else if (f.status === 'implemented' && f.review === 'pending') open(`Implemented: ${title}. Review it, then accept it or ask for rework.`);
       else if (f.status === 'failed') open(`Failed: ${title} — ${f.reason ?? ''}`, true);
       else if (f.status === 'blocked') open(`Blocked: ${title} — ${f.reason ?? ''}`, true);
       else if (f.status === 'stale') open(`Stale: ${title} — ${f.reason ?? ''}`, true);
@@ -476,9 +490,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   const actions: FeatureActions = {
     create: async (description, budgetUsd, opts) => {
       if (!(await ensureReady())) return undefined;
-      const f = await coordinator.createFeature(description, budgetUsd, { skipProof: opts?.withoutProof });
+      // Without a proof choice, the workflow decides (a workflow without proof starts without it).
+      const f = await coordinator.createFeature(description, budgetUsd, { skipProof: opts?.withoutProof, workflow: opts?.workflow });
       void run(coordinator.plan(f.id));
       return f.id;
+    },
+    continueWithoutReproduction: async (id) => {
+      if (!(await ensureReady())) return;
+      await coordinator.continueWithoutReproduction(id);
+      if (!FeaturePanel.get(id)) openFeature(id);
+      void run(coordinator.implement(id));
     },
     withoutProof: async (id) => {
       if (!(await ensureReady())) return;
@@ -510,6 +531,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       if (!(await ensureReady())) return;
       if (!FeaturePanel.get(id)) openFeature(id);
       void run(coordinator.fix(id, note));
+    },
+    accept: (id) => coordinator.accept(id),
+    rework: async (id, request) => {
+      if (!(await ensureReady())) return;
+      if (!FeaturePanel.get(id)) openFeature(id);
+      void run(coordinator.rework(id, request));
     },
     previewRequest: (requestId) => requests.previewDiff(requestId),
     editSpec: async (id) => {
@@ -769,17 +796,62 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
   });
 
   // New Feature opens the feature chat; the description typed there creates the feature.
-  // A preset ({ description, budgetUsd, withoutProof }) creates it directly (used by tests and scripts).
-  reg('kodeS.newFeature', async (preset?: unknown) => {
+  // A preset ({ description, budgetUsd, withoutProof, workflow }) creates it directly (used by tests and scripts).
+  const startWork = async (preset: unknown, workflow?: string) => {
     if (!(await ensureReady())) return undefined;
-    const p = preset as { description?: string; budgetUsd?: number; withoutProof?: boolean } | undefined;
+    const p = preset as { description?: string; budgetUsd?: number; withoutProof?: boolean; workflow?: string } | undefined;
     if (!p?.description) {
-      FeaturePanel.showDraft(panelDeps);
+      FeaturePanel.showDraft(panelDeps, undefined, workflow);
       return undefined;
     }
-    const id = await actions.create(p.description, p.budgetUsd, { withoutProof: p.withoutProof === true });
+    const id = await actions.create(p.description, p.budgetUsd, { withoutProof: typeof p.withoutProof === 'boolean' ? p.withoutProof : undefined, workflow: p.workflow ?? workflow });
     if (id) openFeature(id);
     return id;
+  };
+  reg('kodeS.newFeature', (preset?: unknown) => startWork(preset));
+  // New Bug Fix: the same chat, with the bug workflow chosen (the investigator plans the fix).
+  reg('kodeS.newBugFix', (preset?: unknown) => startWork(preset, 'bug'));
+  reg('kodeS.continueWithoutReproduction', async (arg?: unknown) => {
+    const id = featureArg(arg) ?? (await pickFeature((f) => f.status === 'blocked' && !!f.reproduction && !f.reproduction.confirmed && !f.reproduction.waived, 'Feature to continue without a reproduction'));
+    if (id) await actions.continueWithoutReproduction(id);
+  });
+
+  // ---- workflows: add and edit in one form; a preset ({ name, workflow }) saves directly.
+  const workflowArg = (arg: unknown): string | undefined => (typeof arg === 'string' ? arg : (arg as { workflow?: string } | undefined)?.workflow);
+  const isWorkflowPreset = (p: unknown): p is { name: string; workflow: Workflow } =>
+    !!p && typeof (p as { name?: unknown }).name === 'string' && typeof (p as { workflow?: unknown }).workflow === 'object';
+  reg('kodeS.addWorkflow', (preset?: unknown) => {
+    kodespace.require();
+    if (isWorkflowPreset(preset)) return kodespace.editWorkflow(undefined, preset);
+    WorkflowPanel.show(undefined, kodespace);
+    return true;
+  });
+  reg('kodeS.editWorkflow', async (arg?: unknown, preset?: unknown) => {
+    const name = workflowArg(arg) ?? (await ui.pick(workflowNames(kodespace.require()).map((w) => ({ label: w })), { placeHolder: 'Workflow to edit' }))?.label;
+    if (!name) return false;
+    if (isWorkflowPreset(preset)) return kodespace.editWorkflow(name, preset);
+    WorkflowPanel.show(name, kodespace);
+    return true;
+  });
+  reg('kodeS.deleteWorkflow', (arg?: unknown, confirm?: unknown) => {
+    const name = workflowArg(arg);
+    return name ? kodespace.deleteWorkflow(name, confirm !== false) : false;
+  });
+  reg('kodeS.resetWorkflow', async (arg?: unknown) => {
+    const name = workflowArg(arg);
+    if (name) await kodespace.resetWorkflow(name);
+  });
+
+  // ---- MCP servers agents can be given
+  reg('kodeS.addMcpServer', (preset?: unknown) => {
+    kodespace.require();
+    const p = preset as { name?: unknown; server?: unknown } | undefined;
+    if (p && typeof p.name === 'string' && p.server && typeof p.server === 'object') return kodespace.addMcpServer({ name: p.name, server: p.server as McpServerConfig });
+    return kodespace.addMcpServer();
+  });
+  reg('kodeS.removeMcpServer', (arg?: unknown, confirm?: unknown) => {
+    const name = typeof arg === 'string' ? arg : (arg as { mcpServer?: string } | undefined)?.mcpServer;
+    return name ? kodespace.removeMcpServer(name, confirm !== false) : false;
   });
   reg('kodeS.showActivity', async (arg?: unknown) => {
     const id = featureArg(arg) ?? coordinator.activeFeatureId ?? (await pickFeature(() => true, 'Feature whose activity to show'));
@@ -798,6 +870,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     const note = await ui.inputBox({ title: 'Fix failures', prompt: 'Optional: describe what is wrong. Only the failing tests are fixed.' });
     if (note === undefined) return;
     await actions.fix(id, note);
+  });
+  reg('kodeS.accept', async (arg?: unknown) => {
+    const id = featureArg(arg) ?? (await pickFeature((f) => awaitingReview(f), 'Feature to accept'));
+    if (id) await actions.accept(id);
+  });
+  reg('kodeS.rework', async (arg?: unknown) => {
+    const candidates = new Set<string>();
+    for (const f of await coordinator.listFeatures()) if (await coordinator.canRework(f.id)) candidates.add(f.id);
+    const id = featureArg(arg) ?? (await pickFeature((f) => candidates.has(f.id), 'Feature to rework'));
+    if (!id) return;
+    if (!(await coordinator.canRework(id))) {
+      void ui.info('Rework applies to a finished feature: one that passed, or was implemented without proof.');
+      return;
+    }
+    const request = await ui.inputBox({ title: 'Request rework', prompt: 'What should change? Claude continues where it stopped, then Kode-S proves the feature again.' });
+    if (!request?.trim()) return;
+    await actions.rework(id, request.trim());
   });
   reg('kodeS.openFeature', async (arg?: unknown) => {
     const id = featureArg(arg) ?? (await pickFeature(() => true, 'Feature to open'));
@@ -932,7 +1021,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
     },
     webviewTraffic,
     claudeAdapter,
-    trees: { folders: foldersTree, agents: agentsTree, features: featuresTree, chats: chatsTree, requests: requestsTree },
+    trees: { folders: foldersTree, agents: agentsTree, workflows: workflowsTree, features: featuresTree, chats: chatsTree, requests: requestsTree },
     decorations,
     statusText: () => ({ main: main.text, bell: coordinator.pendingRequests().length ? bell.text : undefined, tooltip: typeof main.tooltip === 'string' ? main.tooltip : undefined }),
     setAdapter: (a) => coordinator.setAdapter(a),
@@ -945,6 +1034,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
       chat: (id) => chatHandle(ChatPanel.get(id)),
       agent: (name) => {
         const p = AgentPanel.get(name);
+        return p && { html: p.panel.webview.html, id: name, receive: (m) => p.receive(m), dispose: () => p.panel.dispose() };
+      },
+      workflow: (name) => {
+        const p = WorkflowPanel.get(name);
         return p && { html: p.panel.webview.html, id: name, receive: (m) => p.receive(m), dispose: () => p.panel.dispose() };
       },
       setup: (alias) => {

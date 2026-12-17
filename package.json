@@ -2,7 +2,7 @@
   "name": "kode-s",
   "displayName": "Kode-S",
   "description": "Hand a feature to Claude and get back working code, proven against its spec by integration tests or UI automation.",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "publisher": "RakeshRajaiah",
   "author": {
     "name": "Rakesh-gene"
@@ -72,6 +72,10 @@
         {
           "id": "kodeS.agents",
           "name": "Agents"
+        },
+        {
+          "id": "kodeS.workflows",
+          "name": "Workflows"
         },
         {
           "id": "kodeS.features",
@@ -247,10 +251,52 @@
         "icon": "$(trash)"
       },
       {
+        "command": "kodeS.addMcpServer",
+        "title": "Add MCP Server",
+        "category": "Kode-S",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "kodeS.removeMcpServer",
+        "title": "Remove MCP Server",
+        "category": "Kode-S",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "kodeS.addWorkflow",
+        "title": "Add Workflow",
+        "category": "Kode-S",
+        "icon": "$(add)"
+      },
+      {
+        "command": "kodeS.editWorkflow",
+        "title": "Edit Workflow",
+        "category": "Kode-S",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "kodeS.resetWorkflow",
+        "title": "Reset Workflow to Defaults",
+        "category": "Kode-S",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "kodeS.deleteWorkflow",
+        "title": "Delete Workflow",
+        "category": "Kode-S",
+        "icon": "$(trash)"
+      },
+      {
         "command": "kodeS.newFeature",
         "title": "New Feature",
         "category": "Kode-S",
         "icon": "$(add)"
+      },
+      {
+        "command": "kodeS.newBugFix",
+        "title": "New Bug Fix",
+        "category": "Kode-S",
+        "icon": "$(bug)"
       },
       {
         "command": "kodeS.openFeature",
@@ -314,6 +360,23 @@
         "title": "Fix Failures",
         "category": "Kode-S",
         "icon": "$(wrench)"
+      },
+      {
+        "command": "kodeS.accept",
+        "title": "Accept Feature",
+        "category": "Kode-S",
+        "icon": "$(check)"
+      },
+      {
+        "command": "kodeS.rework",
+        "title": "Request Rework",
+        "category": "Kode-S",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "kodeS.continueWithoutReproduction",
+        "title": "Continue Without Reproducing",
+        "category": "Kode-S"
       },
       {
         "command": "kodeS.newChat",
@@ -424,7 +487,22 @@
           "group": "navigation"
         },
         {
+          "command": "kodeS.addMcpServer",
+          "when": "view == kodeS.agents && kodeS.hasKodespace",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kodeS.addWorkflow",
+          "when": "view == kodeS.workflows && kodeS.hasKodespace",
+          "group": "navigation"
+        },
+        {
           "command": "kodeS.newFeature",
+          "when": "view == kodeS.features && kodeS.hasKodespace",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kodeS.newBugFix",
           "when": "view == kodeS.features && kodeS.hasKodespace",
           "group": "navigation@1"
         },
@@ -496,6 +574,26 @@
           "group": "1_edit"
         },
         {
+          "command": "kodeS.removeMcpServer",
+          "when": "view == kodeS.agents && viewItem == mcpServer",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.editWorkflow",
+          "when": "view == kodeS.workflows && viewItem =~ /^workflow/",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.resetWorkflow",
+          "when": "view == kodeS.workflows && viewItem == workflow-builtin",
+          "group": "1_edit@1"
+        },
+        {
+          "command": "kodeS.deleteWorkflow",
+          "when": "view == kodeS.workflows && viewItem == workflow",
+          "group": "inline@2"
+        },
+        {
           "command": "kodeS.openFeature",
           "when": "view == kodeS.features && viewItem =~ /^feature/",
           "group": "1_open"
@@ -504,6 +602,21 @@
           "command": "kodeS.fix",
           "when": "view == kodeS.features && viewItem =~ /^feature-.*-fixable$/",
           "group": "inline@1"
+        },
+        {
+          "command": "kodeS.accept",
+          "when": "view == kodeS.features && viewItem =~ /^feature-.*-review/",
+          "group": "inline@1"
+        },
+        {
+          "command": "kodeS.accept",
+          "when": "view == kodeS.features && viewItem =~ /^feature-.*-review/",
+          "group": "2_state@1"
+        },
+        {
+          "command": "kodeS.rework",
+          "when": "view == kodeS.features && viewItem =~ /^feature-.*-reworkable/",
+          "group": "2_state@2"
         },
         {
           "command": "kodeS.cancel",
@@ -585,6 +698,18 @@
         {
           "command": "kodeS.askAboutSelection",
           "when": "editorHasSelection && kodeS.hasKodespace"
+        },
+        {
+          "command": "kodeS.removeMcpServer",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.resetWorkflow",
+          "when": "false"
+        },
+        {
+          "command": "kodeS.deleteWorkflow",
+          "when": "false"
         }
       ],
       "editor/context": [
@@ -680,6 +805,13 @@
           "maximum": 10,
           "markdownDescription": "Automatic repair cycles per approval when proof fails (each is a diagnosis and a fix). A repair that repeats an earlier strategy is rejected and counts as a cycle. `0` turns automatic repair off; **Fix failures** still works."
         },
+        "kodeS.finishChecks": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 5,
+          "markdownDescription": "Before a task or fix may finish, Kode-S runs its folder's verify commands and the tests the spec requires there, and sends any failures back to Claude in the same session, at most this many times. Failures caught there cost one more turn instead of a diagnosis, a fix and a new proof. `0` turns the finish check off; Claude can still run the folder's commands with Kode-S's check tool."
+        },
         "kodeS.claudeExecutable": {
           "type": "string",
           "default": "",
@@ -767,6 +899,7 @@
     "esbuild": "0.28.2",
     "mocha": "^11.0.0",
     "typescript": "~5.9.3",
-    "vitest": "5.1.0"
+    "vitest": "5.1.0",
+    "zod": "4.6.7"
   }
 }

@@ -3,7 +3,10 @@ import * as path from 'node:path';
 import { inventoryFromReport, type CommandInventory, type FolderInventory } from './context/inventory';
 import { buildProjectMap, MAP_VERSION, type ProjectMap } from './context/projectMap';
 import { PLANNING_BUDGET_CHARS, renderFolderContext, TASK_BUDGET_CHARS } from './context/render';
-import type { AgentAdapter, AgentEvent, AgentRequest, AgentRun, AgentRunResult, AgentRunSpec, Decision } from './agent';
+import type { AgentAdapter, AgentEvent, AgentRequest, AgentRun, AgentRunResult, AgentRunSpec, Decision, KodesTool } from './agent';
+import { checkTool, failingFirstMessage, failingFirstProblems, finishCheckLimit, finishCheckMessage, FolderChecker, guardShellCommand, type DeclaredCommand } from './selfCheck';
+import { gitTool, resolveMcpServers, runCommandTool, runGrants, toolsNote } from './agentTools';
+import { DEFAULT_WORKFLOW, featureWorkflow, hasWorkflow, resolveWorkflow, type ResolvedWorkflow } from './workflows';
 import type { CommandRunner } from './commandRunner';
 import type { ProofChecker } from './proofChecker';
 import {
@@ -11,20 +14,25 @@ import {
   KODE_S_ROLE_NO_PROOF,
   diagnosisPrompt,
   failureList,
-  extractHandoff,
   fixPrompt,
   isRepeatedStrategy,
   parseDiagnosis,
   planningPrompt,
+  reworkPrompt,
+  runHandoff,
   specCorrectionPrompt,
   taskPrompt,
+  type FeatureMemory,
   type FolderConfigInfo,
+  type PromptProofOptions,
+  type PromptWorkflow,
+  type WorkNote,
 } from './prompts';
 import { renderOpenSpec, type OpenSpecChange } from './openspec';
 import type { Redactor } from './redact';
 import { RequestBroker, type PendingRequest } from './requests';
 import { discoverClaudeConfig } from './setupDiscovery';
-import { approvalHash, inventoryProblems, normalizeSpec, parseSpec, setupAdditions, specFolders, taskFileProblems, validateSpec, withoutProofs } from './spec';
+import { approvalHash, inventoryProblems, normalizeSpec, parseSpec, setupAdditions, specFolders, taskFileProblems, testsFirstProblems, validateSpec, withoutProofs, type ProofOptions } from './spec';
 import type { Store } from './store';
 import type {
   CommandOutcome,
@@ -37,16 +45,18 @@ import type {
   RunKind,
   RunUsage,
   Spec,
+  SpecProof,
+  SpecTask,
   TaskRun,
 } from './types';
-import { ACTIVE_STATUSES } from './types';
+import { ACTIVE_STATUSES, MAX_REPAIR_CYCLES, REPAIR_CYCLES_LIMIT } from './types';
 import { Emitter, newId, nowIso, stableStringify, tail, withTimeout } from './util';
 import { readReportText } from './reports';
 
-/** The default number of automatic repair cycles per approval (setting `kodeS.maxRepairCycles`). */
-export const MAX_REPAIR_CYCLES = 3;
-/** The most automatic repair cycles the setting allows. */
-export const REPAIR_CYCLES_LIMIT = 10;
+/** What a run gets beyond its prompt: Kode-S's tools and hooks. */
+type RunExtras = Pick<AgentRunSpec, 'tools' | 'beforeFinish' | 'beforeFinishTimeoutSeconds' | 'guardCommand'>;
+
+export { MAX_REPAIR_CYCLES, REPAIR_CYCLES_LIMIT };
 /** How many times the planner is sent back to correct a spec Kode-S can't approve. */
 export const MAX_SPEC_CORRECTIONS = 2;
 
@@ -78,6 +88,11 @@ export interface CoordinatorSettings {
   taskTimeoutMinutes: number;
   /** Automatic repair cycles per approval (0 turns automatic repair off; Fix still works). Default 3. */
   maxRepairCycles?: number;
+  /**
+   * How many times the finish check may send a task or fix back to work when its folder's build or
+   * required tests fail (0 turns the finish check off; the check tool stays). Default 2.
+   */
+  finishChecks?: number;
 }
 
 /** The repair limit from settings: a whole number from 0 to REPAIR_CYCLES_LIMIT, else the default. */
@@ -154,7 +169,22 @@ export class Coordinator {
     this.requestsChanged = this.broker.changed;
     this.broker.decided.on((pr) => {
       if (pr.ownerKind === 'feature' && pr.decision) this.entry(pr.ownerId, 'request', `${describeDecision(pr.decision)}: ${describeRequest(pr.request, pr.roots)}`, pr.label);
+      if (pr.ownerKind === 'feature' && pr.decision?.type === 'answer') void this.recordAnswers(pr.ownerId, pr.decision.answers);
     });
+  }
+
+  /**
+   * Keeps the user's answers on the feature. Otherwise only the run that asked knows them: a task,
+   * a fix or a re-plan (a new session) would not.
+   */
+  private async recordAnswers(id: string, answers: Record<string, string>): Promise<void> {
+    const given = Object.entries(answers).filter(([q, a]) => q.trim() && String(a ?? '').trim());
+    if (!given.length) return;
+    const f = await this.getFeature(id).catch(() => undefined);
+    if (!f) return;
+    const at = nowIso();
+    const kept = [...(f.answers ?? []), ...given.map(([question, answer]) => ({ at, question: this.d.redactor.redact(question), answer: this.d.redactor.redact(String(answer)) }))];
+    await this.update(f, { answers: kept.slice(-50) });
   }
 
   // ---------------------------------------------------------------- queries
@@ -235,14 +265,24 @@ export class Coordinator {
 
   // ---------------------------------------------------------------- planning
 
-  async createFeature(description: string, budgetUsd?: number, opts: { skipProof?: boolean } = {}): Promise<Feature> {
+  /**
+   * Creates a feature that follows a workflow of the kodespace (default `feature`). Without a
+   * choice about proof, the workflow decides it.
+   */
+  async createFeature(description: string, budgetUsd?: number, opts: { skipProof?: boolean; workflow?: string } = {}): Promise<Feature> {
     if (!description.trim()) throw new Error('Describe the feature first.');
     if (this.busy) throw new Error('Another feature is running. Kode-S runs one feature at a time.');
     const blocked = this.d.blockedBy?.();
     if (blocked) throw new Error(blocked);
+    const { ks } = await this.context();
+    const name = opts.workflow?.trim() || DEFAULT_WORKFLOW;
+    if (!hasWorkflow(ks, name)) throw new Error(`The workflow "${name}" does not exist in this kodespace.`);
+    const wf = resolveWorkflow(ks, name);
+    const skipProof = opts.skipProof ?? !wf.proof;
     const f: Feature = {
       id: newId(),
       description: description.trim(),
+      ...(name !== DEFAULT_WORKFLOW ? { workflow: name } : {}),
       status: 'planning',
       createdAt: nowIso(),
       updatedAt: nowIso(),
@@ -250,12 +290,18 @@ export class Coordinator {
       costUsd: 0,
       runs: [],
       repairs: [],
-      ...(opts.skipProof ? { skipProof: true } : {}),
+      ...(skipProof ? { skipProof: true } : {}),
     };
     await this.save(f);
     this.entry(f.id, 'user', f.description);
+    if (name !== DEFAULT_WORKFLOW) this.status(f.id, `${wf.title}: ${wf.description || `the ${name} workflow`}`);
     if (f.skipProof) this.status(f.id, NO_PROOF_NOTE);
     return f;
+  }
+
+  /** What a spec of this feature must satisfy, and what its approval binds, under its workflow. */
+  private specOpts(f: Feature, wf: ResolvedWorkflow): ProofOptions {
+    return { skipProof: !!f.skipProof, testsFirst: wf.testsFirst, bug: wf.kind === 'bug', diagnoser: wf.diagnoser };
   }
 
   /**
@@ -277,7 +323,7 @@ export class Coordinator {
     await this.d.store.writeSpec(id, stripped);
     await this.writeOpenSpec(id).catch((err: Error) => this.d.log?.(`OpenSpec copy of ${id} not written: ${err.message}`));
     const { ks, setups } = await this.context();
-    const errors = validateSpec(stripped, ks, setups, { skipProof: true });
+    const errors = validateSpec(stripped, ks, setups, { ...this.specOpts(f, featureWorkflow(ks, f)), skipProof: true });
     if (errors.length) {
       await this.update(f, { status: 'blocked', reason: `The spec is not valid: ${errors.join(' ')} Edit the spec or re-plan with feedback.` });
       return 'blocked';
@@ -298,24 +344,25 @@ export class Coordinator {
     const { ks, setups } = await this.context();
     const notSetUp = Object.keys(ks.folders).filter((a) => !setups[a]);
     if (notSetUp.length) throw new Error(`Set up these folders before adding proof: ${notSetUp.join(', ')}. Proof needs their build and test commands.`);
-    const { spec } = await this.readSpec(id);
-    const done = (spec?.tasks ?? []).filter((t) => f.runs.some((r) => r.kind === 'task' && r.taskId === t.id && r.status === 'completed')).map((t) => t.id);
     await this.update(f, { skipProof: false, approval: undefined, reason: undefined });
-    const feedback = [
-      'Prove this feature now: add a proof for every criterion, using the folder commands that write a test report (add a command under "setup" only where a folder has a runner but no command for it).',
-      done.length
-        ? `Tasks ${done.join(', ')} are already implemented. Keep them in the spec unchanged, with the same IDs (Kode-S does not run them again), check what they built, and add new tasks with new IDs only for the tests and changes still needed to prove the criteria.`
-        : 'No task has been implemented yet.',
-    ].join(' ');
-    await this.plan(id, feedback);
+    // plan() tells the planner which tasks are already implemented.
+    await this.plan(
+      id,
+      'Prove this feature now: add a proof for every criterion, using the folder commands that write a test report (add a command under "setup" only where a folder has a runner but no command for it). Check what the implemented tasks built, and add tasks only for the tests and changes still needed to prove the criteria.',
+    );
   }
 
-  /** Runs the planner read-only and stores a spec awaiting approval. */
+  /**
+   * Runs the workflow's planner read-only and stores a spec awaiting approval. A workflow without
+   * approval approves it and implements it at once.
+   */
   async plan(id: string, feedback?: string): Promise<void> {
     await this.exclusive(id, async (busy) => {
       const f = await this.must(id);
       const { ks, setups } = await this.context();
-      const proofOpts = { skipProof: !!f.skipProof };
+      const wf = featureWorkflow(ks, f);
+      const proofOpts = this.specOpts(f, wf);
+      if (!ks.agents[wf.planner]) throw new StopError('blocked', `The ${wf.title} workflow plans with the agent "${wf.planner}", which this kodespace does not have. Add the agent or change the workflow.`);
       const notSetUp = Object.keys(ks.folders).filter((a) => !setups[a]);
       if (Object.keys(ks.folders).length === 0) throw new StopError('blocked', 'The kodespace has no folders.');
       // Proof needs every folder's commands. Without proof, Kode-S runs nothing, so none are needed.
@@ -323,6 +370,10 @@ export class Coordinator {
         throw new StopError('blocked', `Set up these folders before planning: ${notSetUp.join(', ')}. Or continue without proof.`);
       }
       const previous = feedback ? (await this.readSpec(id)).spec : undefined;
+      // A re-plan continues the feature: tasks already implemented keep their IDs and are not run
+      // again, so the planner is told which they are, and new work must get new IDs.
+      const done = (previous?.tasks ?? []).filter((t) => taskDone(f, t.id));
+      const plannerFeedback = feedback && done.length ? `${feedback}\n\n${doneTasksNote(done.map((t) => t.id))}` : feedback;
       if (feedback) this.entry(id, 'user', feedback);
       await this.update(f, { status: 'planning', reason: undefined, approval: undefined, feedback });
       this.status(id, feedback ? 'Re-planning with your feedback' : 'Claude is reading the code to plan the feature');
@@ -335,8 +386,46 @@ export class Coordinator {
       const { texts: contexts, inventories } = await this.folderContexts(ks, setups, Object.keys(ks.folders), PLANNING_BUDGET_CHARS);
       const mapped = Object.entries(contexts).filter(([, t]) => t);
       if (mapped.length) this.status(id, `Project maps ready: ${mapped.map(([a, t]) => `${a} (~${Math.round(t!.length / 4)} tokens)`).join(', ')}`);
-      const base = { kind: 'plan' as RunKind, folderAlias: firstAlias, otherAliases: rest, agentName: 'planner', mode: 'read-only' as const, ks, setups };
-      let result = await this.runAgent(busy, f, { ...base, prompt: planningPrompt(f.description, ks, setups, feedback, previous, configs, contexts, proofOpts) });
+      // What Kode-S can't approve in a spec: an unknown command, a criterion without proof, a task
+      // file that does not exist, a test the inventory says is missing, …
+      const problemsOf = async (spec: Spec): Promise<string[]> => {
+        const problems = [...validateSpec(spec, ks, setups, proofOpts), ...changedDoneTasks(done, spec)];
+        if (problems.length) return problems;
+        return [...inventoryProblems(spec, inventories), ...(wf.testsFirst && !f.skipProof ? testsFirstProblems(spec, inventories) : []), ...(await taskFileProblems(spec, ks))];
+      };
+      // The planner submits the spec with a tool and Kode-S checks it at once, so it corrects
+      // problems in the same turn instead of in a correction run, and doesn't write the spec twice.
+      let submitted: Spec | undefined;
+      const submitSpec: KodesTool = {
+        name: 'submit_spec',
+        description:
+          "Submit the feature spec to Kode-S. Kode-S checks it at once against the folders, their commands and the code, and replies with the problems it can't approve, or accepts it.",
+        params: { spec: { type: 'object', description: 'The whole spec, as a JSON object in the shape the prompt describes.' } },
+        run: async (args) => {
+          let spec: Spec;
+          try {
+            const raw = typeof args.spec === 'string' ? (JSON.parse(args.spec) as unknown) : args.spec;
+            const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+            spec = normalizeSpec((obj.spec && typeof obj.spec === 'object' ? obj.spec : obj) as Record<string, unknown>);
+          } catch (err) {
+            return { text: `Kode-S could not read the spec (${(err as Error).message}). Submit it as a JSON object in the shape the prompt describes.`, isError: true };
+          }
+          if (f.skipProof) spec = withoutProofs(spec);
+          submitted = spec;
+          if (spec.tasks.length === 0) return { text: 'Kode-S received a spec with no tasks: it will tell the user nothing needs building. End your turn with one sentence saying why.' };
+          const problems = await problemsOf(spec);
+          if (problems.length === 0) {
+            this.entry(id, 'status', 'Spec submitted: Kode-S accepted it');
+            return { text: "Kode-S accepted the spec. End your turn now with one short sentence; don't repeat the spec." };
+          }
+          this.entry(id, 'status', `Spec submitted: ${problems.length} problem${problems.length === 1 ? '' : 's'} sent back to Claude`);
+          for (const p of problems) this.entry(id, 'status', `Spec check: ${p}`);
+          return { text: `Kode-S can't approve this spec yet:\n${problems.map((p) => `- ${p}`).join('\n')}\nFix these and submit the whole corrected spec again.`, isError: true };
+        },
+      };
+      const planOpts: PromptProofOptions = { skipProof: !!f.skipProof, submitSpec: true, answers: f.answers, workflow: promptWorkflow(wf) };
+      const base = { kind: 'plan' as RunKind, folderAlias: firstAlias, otherAliases: rest, agentName: wf.planner, mode: 'read-only' as const, ks, setups, extra: { tools: [submitSpec] } };
+      let result = await this.runAgent(busy, f, { ...base, prompt: planningPrompt(f.description, ks, setups, plannerFeedback, previous, configs, contexts, planOpts) });
       if (result.status !== 'completed') throw this.runStop(result, 'Planning');
 
       // Kode-S checks the spec against the folders as they are, and sends the planner back to fix
@@ -345,13 +434,14 @@ export class Coordinator {
         let spec: Spec | undefined;
         let problems: string[];
         try {
-          spec = parseSpec(result.finalMessage);
+          // The spec the planner submitted in this run is its answer; otherwise the JSON in its reply.
+          spec = submitted ?? parseSpec(result.finalMessage);
+          submitted = undefined;
           // Proofs the planner wrote anyway are dropped rather than sent back for correction.
           if (f.skipProof) spec = withoutProofs(spec);
           await this.d.store.writeSpec(id, spec);
           await this.writeOpenSpec(id).catch((err: Error) => this.d.log?.(`OpenSpec copy of ${id} not written: ${err.message}`));
-          problems = validateSpec(spec, ks, setups, proofOpts);
-          if (problems.length === 0) problems = [...inventoryProblems(spec, inventories), ...(await taskFileProblems(spec, ks))];
+          problems = await problemsOf(spec);
         } catch (err) {
           problems = [`No spec JSON was found in the answer (${(err as Error).message}).`];
         }
@@ -375,13 +465,40 @@ export class Coordinator {
         result = await this.runAgent(busy, f, {
           ...base,
           prompt: sessionId
-            ? specCorrectionPrompt(problems, proofOpts)
-            : planningPrompt(f.description, ks, setups, `${feedback ? `${feedback}\n\n` : ''}Kode-S rejected the last spec:\n${problems.map((p) => `- ${p}`).join('\n')}`, spec, configs, contexts, proofOpts),
+            ? specCorrectionPrompt(problems, planOpts)
+            : planningPrompt(f.description, ks, setups, `${plannerFeedback ? `${plannerFeedback}\n\n` : ''}Kode-S rejected the last spec:\n${problems.map((p) => `- ${p}`).join('\n')}`, spec, configs, contexts, planOpts),
           resumeSessionId: sessionId,
         });
         if (result.status !== 'completed') throw this.runStop(result, 'Planning');
       }
     });
+    await this.approveAutomatically(id);
+  }
+
+  /**
+   * A workflow without approval approves a spec that is ready and starts the work. A spec that adds
+   * commands to folder setups still waits for the user, because approving it saves them.
+   */
+  private async approveAutomatically(id: string): Promise<void> {
+    const f = await this.getFeature(id);
+    if (!f || f.status !== 'awaiting-approval') return;
+    const { ks } = await this.context();
+    const wf = featureWorkflow(ks, f);
+    if (wf.approval) return;
+    const { spec } = await this.readSpec(id);
+    if (!spec || spec.tasks.length === 0) return;
+    if (spec.setup?.length && !f.skipProof) {
+      this.status(id, `The spec adds commands to folder setups, so it waits for your approval (the ${wf.title} workflow approves other specs automatically).`);
+      return;
+    }
+    try {
+      await this.approve(id);
+    } catch (err) {
+      this.status(id, `The spec could not be approved automatically: ${(err as Error).message}`);
+      return;
+    }
+    this.status(id, `Approved automatically: the ${wf.title} workflow does not ask for approval.`);
+    await this.implement(id);
   }
 
   // ---------------------------------------------------------------- spec and approval
@@ -436,7 +553,7 @@ export class Coordinator {
       if (error && f.status !== 'cancelled') await this.update(f, { status: 'blocked', reason: error, approval: undefined });
       return;
     }
-    const proofOpts = { skipProof: !!f.skipProof };
+    const proofOpts = this.specOpts(f, featureWorkflow(ks, f));
     const hash = approvalHash(spec, ks, setups, proofOpts);
     if (f.approval && f.approval.hash === hash) return;
     if (f.status === 'passed') {
@@ -472,7 +589,7 @@ export class Coordinator {
     const { spec, error } = await this.readSpec(id);
     if (!spec) throw new Error(error ?? 'The feature has no spec yet.');
     const ctx = await this.context();
-    const proofOpts = { skipProof: !!f.skipProof };
+    const proofOpts = this.specOpts(f, featureWorkflow(ctx.ks, f));
     const errors = validateSpec(spec, ctx.ks, ctx.setups, proofOpts);
     if (errors.length) throw new Error(`The spec is not valid: ${errors.join(' ')}`);
     // Approving the spec approves the proof commands it adds: save them to the folder setups.
@@ -490,40 +607,66 @@ export class Coordinator {
       status: f.status === 'passed' || f.status === 'implemented' ? f.status : 'approved',
       approval: { hash, at: nowIso() },
       reason: undefined,
-      // The repair budget is per approval.
+      // The repair budget is per approval, and a new spec has its tests checked before the change again.
       repairs: sameApproval ? f.repairs : [],
+      reproduction: sameApproval ? f.reproduction : undefined,
     });
+  }
+
+  /**
+   * Go on although the required tests did not all fail before the change (for a bug: it was not
+   * reproduced). The user decides this after reading why; the next Continue makes the change.
+   */
+  async continueWithoutReproduction(id: string): Promise<void> {
+    const f = await this.must(id);
+    if (this.busy?.featureId === id || ACTIVE_STATUSES.includes(f.status)) throw new Error('The feature is busy. Wait for it to stop, or cancel it first.');
+    if (!f.reproduction || f.reproduction.confirmed || f.reproduction.waived) throw new Error('There is no failed tests-first check to skip.');
+    await this.update(f, { reproduction: { ...f.reproduction, waived: true } });
+    const { ks } = await this.context();
+    this.status(id, featureWorkflow(ks, f).kind === 'bug' ? 'You chose to fix the bug without a confirmed reproduction.' : 'You chose to go on although not every required test failed before the change.');
   }
 
   // ---------------------------------------------------------------- implement, continue
 
-  /** Implement or Continue: runs unfinished tasks in order, then proof and repair. */
+  /**
+   * Implement or Continue: runs unfinished tasks in order, then proof and repair. With tests first,
+   * the tasks that write the required tests run first, Kode-S checks that those tests fail, and only
+   * then do the other tasks make the change.
+   */
   async implement(id: string): Promise<void> {
     await this.exclusive(id, async (busy) => {
       let f = await this.must(id);
       const { spec, ks, setups } = await this.checkApproval(f);
       await this.update(f, { status: 'implementing', reason: undefined, budgetExhausted: false });
+      const wf = featureWorkflow(ks, f);
       const proofOpts = { skipProof: !!f.skipProof };
+      const testsFirst = wf.testsFirst && !f.skipProof;
+      const testTasks = testsFirst ? spec.tasks.filter((t) => t.phase === 'test') : [];
+      const changeTasks = spec.tasks.filter((t) => !testTasks.includes(t));
+      const order = [...testTasks, ...changeTasks];
 
       // Without proof Kode-S runs no commands at all, not even the dependency check.
       if (!f.skipProof) await this.ensureDependencies(busy, f, spec, ks, setups);
 
-      for (const task of spec.tasks) {
+      const runTask = async (task: SpecTask): Promise<void> => {
         f = await this.must(id);
-        if (f.runs.some((r) => r.kind === 'task' && r.taskId === task.id && r.status === 'completed')) continue;
+        if (taskDone(f, task.id)) return;
         await this.checkApproval(f);
-        const handoffs = spec.tasks
-          .map((t) => {
-            const done = f.runs.find((r) => r.kind === 'task' && r.taskId === t.id && r.status === 'completed');
-            return done ? { taskId: t.id, folder: t.folder, handoff: done.handoff ?? '' } : undefined;
-          })
-          .filter((h): h is { taskId: string; folder: string; handoff: string } => !!h);
+        // Everything done so far, fixes and reworks included: a task added by a re-plan runs after them.
+        const handoffs = workLog(f);
         const previous = [...f.runs].reverse().find((r) => r.kind === 'task' && r.taskId === task.id);
         const resumeSessionId = previous?.sessionId && previous.status !== 'completed' ? previous.sessionId : undefined;
         const others = Object.keys(ks.folders).filter((a) => a !== task.folder);
-        this.status(id, `Task ${task.id} in ${task.folder}: ${task.title}`);
+        const writesTestsFirst = testTasks.includes(task);
+        this.status(id, `Task ${task.id} in ${task.folder}${writesTestsFirst ? ' (tests first)' : ''}: ${task.title}`);
 
-        const base = { kind: 'task' as RunKind, taskId: task.id, folderAlias: task.folder, otherAliases: others, agentName: task.agent, mode: 'write' as const, ks, setups };
+        // The task checks its own work: the check tool, the finish check and the shell guard. While a
+        // later task works in the same folder, its finish check only builds: some of the folder's
+        // required tests belong to that task. A task that writes the tests first checks they fail.
+        const laterInFolder = order.slice(order.indexOf(task) + 1).some((t) => t.folder === task.folder && testTasks.includes(t) === writesTestsFirst);
+        const checks = this.selfChecks(busy, f, spec, ks, setups, task.folder, !laterInFolder, writesTestsFirst ? { failingFirst: !laterInFolder, bug: wf.kind === 'bug' } : {});
+        const base = { kind: 'task' as RunKind, taskId: task.id, folderAlias: task.folder, otherAliases: others, agentName: task.agent, mode: 'write' as const, ks, setups, extra: checks.extra };
+        const taskOpts: PromptProofOptions = { ...proofOpts, ...checks.prompt, answers: f.answers, workflow: promptWorkflow(wf), reproduction: f.reproduction, failingFirst: writesTestsFirst };
         const claude = await folderClaudeConfig(ks.folders[task.folder]?.path);
         // The task's folder map, with the planner's files for this task first.
         const folderContext = resumeSessionId
@@ -533,7 +676,7 @@ export class Coordinator {
           ...base,
           prompt: resumeSessionId
             ? 'Your previous run on this task was interrupted. Continue where you stopped and complete the task. End with a HANDOFF: line.'
-            : taskPrompt(spec, task, ks, handoffs, undefined, folderContext, claude, proofOpts),
+            : taskPrompt(spec, task, ks, handoffs, undefined, folderContext, claude, taskOpts),
           resumeSessionId,
         });
         if (resumeSessionId && result.status === 'failed' && !result.finalMessage) {
@@ -541,20 +684,92 @@ export class Coordinator {
           const fresh = (await this.folderContexts(ks, setups, [task.folder], TASK_BUDGET_CHARS, { [task.folder]: (task.files ?? []).map((x) => x.path) })).texts[task.folder];
           result = await this.runAgent(busy, f, {
             ...base,
-            prompt: taskPrompt(spec, task, ks, handoffs, 'An earlier attempt at this task was interrupted and may have left partial changes. Inspect the folder and complete the work.', fresh, claude, proofOpts),
+            prompt: taskPrompt(spec, task, ks, handoffs, interruptedNote(previous), fresh, claude, taskOpts),
           });
         }
         if (result.status !== 'completed') throw this.runStop(result, `Task ${task.id}`);
+      };
+
+      for (const task of testTasks) await runTask(task);
+      // Before the change starts, the required tests must fail. Once a task has made the change,
+      // this is not checked again.
+      f = await this.must(id);
+      if (testsFirst && !changeTasks.some((t) => taskDone(f, t.id)) && !f.reproduction?.confirmed && !f.reproduction?.waived) {
+        await this.checkFailingFirst(busy, id, spec, ks, setups, wf);
       }
+      for (const task of changeTasks) await runTask(task);
 
       if (f.skipProof) {
         f = await this.must(id);
-        await this.update(f, { status: 'implemented', reason: undefined });
-        this.status(id, 'Implemented: every task is done. It was implemented without proof, so nothing was verified.');
+        await this.update(f, { status: 'implemented', reason: undefined, ...finishedReview(f, wf) });
+        this.status(id, `Implemented: every task is done. It was implemented without proof, so nothing was verified.${wf.review ? ' Review it, then accept it or ask for rework.' : ` The ${wf.title} workflow accepts it without review.`}`);
         return;
       }
       await this.proveAndRepair(busy, id, spec, ks, setups);
     });
+  }
+
+  /**
+   * Tests first: runs the required tests before the change. Every one must exist and fail; for a
+   * bug, that shows the tests reproduce it. Otherwise the feature stops with what is wrong.
+   */
+  private async checkFailingFirst(busy: Busy, id: string, spec: Spec, ks: Kodespace, setups: Record<string, FolderSetup | undefined>, wf: ResolvedWorkflow): Promise<void> {
+    const bug = wf.kind === 'bug';
+    let f = await this.must(id);
+    this.status(id, bug ? 'Reproducing the bug: running the new tests before the fix (they must fail)' : 'Running the required tests before the change (they must fail)');
+    const proofs: ProofResult[] = [];
+    for (const alias of specFolders(spec)) {
+      const setup = setups[alias];
+      const folder = ks.folders[alias];
+      if (!setup || !folder) continue;
+      for (const command of [...new Set(spec.proofs.filter((p) => p.folder === alias).map((p) => p.command))]) {
+        const group = spec.proofs.filter((p) => p.folder === alias && p.command === command);
+        const tests = [...new Set(group.flatMap((p) => p.tests))];
+        this.entry(id, 'command', `${alias}$ ${setup.commands[command]?.run.join(' ')}  (before the ${bug ? 'fix' : 'change'}: ${tests.length} test${tests.length === 1 ? '' : 's'} must fail)`);
+        const r = await this.d.proof.runProof({
+          criterion: '',
+          folderAlias: alias,
+          folderPath: folder.path,
+          setup,
+          command,
+          kind: group[0].kind,
+          tests,
+          signal: busy.abort.signal,
+          onOutput: (t) => this.entry(id, 'output', t, alias, true),
+          keepReport: (p) => this.d.store.copyReport(id, p),
+        });
+        if (busy.abort.signal.aborted) throw this.cancelStop(busy);
+        for (const p of group) {
+          const results = r.tests.filter((t) => p.tests.includes(t.id));
+          proofs.push({
+            criterion: p.criterion,
+            folder: alias,
+            command,
+            kind: p.kind,
+            passed: results.length > 0 && results.every((t) => t.status === 'passed'),
+            tests: results,
+            reason: r.reason,
+            exitCode: r.exitCode,
+            reportCopy: r.reportCopy,
+            outputTail: this.d.redactor.redact(r.outputTail ?? ''),
+          });
+        }
+      }
+    }
+    const tests = proofs.flatMap((p) => p.tests);
+    const problems = failingFirstProblems(tests, bug);
+    const confirmed = tests.length > 0 && problems.length === 0;
+    const reason = confirmed ? undefined : problems.join(' ') || 'No required test ran.';
+    f = await this.must(id);
+    await this.update(f, { reproduction: { at: nowIso(), confirmed, proofs, ...(reason ? { reason } : {}) } });
+    if (confirmed) {
+      this.status(id, bug ? `Reproduced: ${tests.length} test${tests.length === 1 ? ' fails' : 's fail'} because of the bug, as ${tests.length === 1 ? 'it' : 'they'} should. Now the fix.` : `${tests.length} required test${tests.length === 1 ? ' fails' : 's fail'} before the change, as ${tests.length === 1 ? 'it' : 'they'} should.`);
+      return;
+    }
+    throw new StopError(
+      'blocked',
+      `${bug ? "The tests don't reproduce the bug yet" : "The required tests don't all fail before the change"}: ${reason} Fix the tests and Continue, re-plan with feedback, or continue without ${bug ? 'a reproduction' : 'this check'}.`,
+    );
   }
 
   /** Whether Fix applies: the feature is approved, not running, and its last proof failed. */
@@ -577,6 +792,77 @@ export class Coordinator {
       await this.update(f, { budgetExhausted: false });
       await this.repairCycle(busy, id, spec, ks, setups, f.proof!, { note: trimmed, requested: true });
       await this.proveAndRepair(busy, id, spec, ks, setups, false);
+    });
+  }
+
+  // ---------------------------------------------------------------- review
+
+  /** Whether Rework applies: the feature is finished (passed, or implemented without proof), approved and not running. */
+  async canRework(id: string): Promise<boolean> {
+    const f = await this.getFeature(id);
+    return !!f && !!f.approval && (f.status === 'passed' || f.status === 'implemented') && this.busy?.featureId !== id;
+  }
+
+  /** The user accepts the finished feature after reviewing it: the feature is done. */
+  async accept(id: string): Promise<void> {
+    const f = await this.must(id);
+    if (this.busy?.featureId === id) throw new Error('The feature is busy.');
+    if (f.status !== 'passed' && f.status !== 'implemented') throw new Error('Only a finished feature can be accepted: one that passed, or was implemented without proof.');
+    if (f.review === 'accepted') return;
+    await this.update(f, { review: 'accepted', acceptedAt: nowIso() });
+    this.status(id, 'Accepted by you: the feature is done.');
+  }
+
+  /**
+   * Rework: the user reviewed the finished feature and asks for more. The request runs in each of
+   * the feature's folders in turn, continuing the session that last worked there (it knows the
+   * code), with the self-checks a task has. Then Kode-S proves the feature again, repairing what
+   * fails with the automatic cycles of a new round, and the feature waits for review again.
+   * Without proof, it is implemented again and waits for review.
+   */
+  async rework(id: string, request: string): Promise<void> {
+    const text = request.trim();
+    if (!text) throw new Error('Describe the changes you want.');
+    if (!(await this.canRework(id))) throw new Error('Rework applies to a finished feature: one that passed, or was implemented without proof.');
+    await this.exclusive(id, async (busy) => {
+      let f = await this.must(id);
+      const { spec, ks, setups } = await this.checkApproval(f);
+      this.entry(id, 'user', text);
+      const reworks = [...(f.reworks ?? []), { at: nowIso(), request: text }];
+      const round = reworks.length;
+      await this.update(f, { status: 'implementing', review: undefined, reworks, reason: undefined, budgetExhausted: false });
+      const proofOpts = { skipProof: !!f.skipProof };
+      const folders = specFolders(spec).filter((a) => ks.folders[a]);
+      const earlier: { folder: string; handoff: string }[] = [];
+      const brief = text.split('\n')[0].slice(0, 80);
+      for (const alias of folders) {
+        f = await this.must(id);
+        await this.checkApproval(f);
+        const agentName = [...spec.tasks].reverse().find((t) => t.folder === alias)?.agent ?? featureWorkflow(ks, f).coder;
+        const continueFrom = repairSession(f.runs, alias, agentName);
+        const claude = await folderClaudeConfig(ks.folders[alias]?.path);
+        const checks = this.selfChecks(busy, f, spec, ks, setups, alias);
+        const work = workLog(f, alias);
+        const prompt = (continued: boolean) => reworkPrompt(spec, text, { ...proofOpts, ...checks.prompt, answers: f.answers, round, folder: alias, folders, earlier: [...earlier], continued, work, claude });
+        const base = { kind: 'rework' as RunKind, round, folderAlias: alias, otherAliases: Object.keys(ks.folders).filter((a) => a !== alias), agentName, mode: 'write' as const, ks, setups, extra: checks.extra };
+        this.status(id, `Rework ${round} in ${alias}: ${brief}`);
+        let result = await this.runAgent(busy, f, { ...base, prompt: prompt(!!continueFrom), resumeSessionId: continueFrom });
+        if (continueFrom && result.status === 'failed' && !result.finalMessage && !busy.cancelReason) {
+          this.status(id, `Rework ${round} in ${alias}: the earlier session could not be continued; working in a new session`);
+          result = await this.runAgent(busy, await this.must(id), { ...base, prompt: prompt(false) });
+        }
+        if (result.status !== 'completed') throw this.runStop(result, `Rework ${round} in ${alias}`);
+        const last = [...(await this.must(id)).runs].reverse().find((r) => r.kind === 'rework' && r.folder === alias);
+        earlier.push({ folder: alias, handoff: last?.handoff ?? '' });
+      }
+      if (f.skipProof) {
+        f = await this.must(id);
+        const wf = featureWorkflow(ks, f);
+        await this.update(f, { status: 'implemented', reason: undefined, ...finishedReview(f, wf) });
+        this.status(id, `Rework ${round} is done. It was implemented without proof, so nothing was verified.${wf.review ? ' Review it, then accept it or ask for more.' : ''}`);
+        return;
+      }
+      await this.proveAndRepair(busy, id, spec, ks, setups);
     });
   }
 
@@ -814,7 +1100,7 @@ export class Coordinator {
     if (!spec) throw new StopError('blocked', error ?? 'The feature has no spec.');
     const { ks, setups } = await this.context();
     if (!f.approval) throw new StopError('awaiting-approval', 'Approve the spec before implementing.');
-    if (approvalHash(spec, ks, setups, { skipProof: !!f.skipProof }) !== f.approval.hash) {
+    if (approvalHash(spec, ks, setups, this.specOpts(f, featureWorkflow(ks, f))) !== f.approval.hash) {
       throw new StopError('awaiting-approval', 'The spec, a folder setup or an agent changed after approval. Review and approve again.');
     }
     return { spec, ks, setups };
@@ -926,7 +1212,6 @@ export class Coordinator {
   }
 
   private async proveAndRepair(busy: Busy, id: string, spec: Spec, ks: Kodespace, setups: Record<string, FolderSetup | undefined>, autoRepair = true): Promise<void> {
-    const automatic = (f: Feature) => f.repairs.filter((r) => !r.requested).length;
     for (;;) {
       let f = await this.must(id);
       this.status(id, 'Verifying: running build and tests');
@@ -936,8 +1221,9 @@ export class Coordinator {
       const last = f.repairs[f.repairs.length - 1];
       if (last?.outcome === 'pending') last.outcome = record.passed ? 'passed' : 'failed';
       if (record.passed) {
-        await this.update(f, { status: 'passed', proof: record, reason: undefined, repairs: f.repairs });
-        this.status(id, 'Passed: every criterion is proven');
+        const wf = featureWorkflow(ks, f);
+        await this.update(f, { status: 'passed', proof: record, reason: undefined, repairs: f.repairs, ...finishedReview(f, wf) });
+        this.status(id, wf.review ? 'Passed: every criterion is proven' : `Passed: every criterion is proven. The ${wf.title} workflow accepts it without review: it is done.`);
         return;
       }
       await this.update(f, { proof: record, repairs: f.repairs });
@@ -945,8 +1231,8 @@ export class Coordinator {
       if (!autoRepair) {
         throw new StopError('failed', `The fix did not make the proof pass: ${record.reason ?? ''} Describe what to fix and use Fix again, or re-plan.`);
       }
-      const limit = repairLimit(this.d.settings().maxRepairCycles);
-      if (automatic(f) >= limit) throw new StopError('failed', repairsExhausted(limit, record.reason));
+      const limit = this.repairLimitOf(f, ks);
+      if (automaticRepairs(f) >= limit) throw new StopError('failed', repairsExhausted(limit, record.reason));
       await this.repairCycle(busy, id, spec, ks, setups, record);
     }
   }
@@ -962,8 +1248,11 @@ export class Coordinator {
   ): Promise<void> {
     let f = await this.must(id);
     const cycle = f.repairs.length + 1;
-    const limit = repairLimit(this.d.settings().maxRepairCycles);
-    const label = user.requested ? `Fix ${cycle}` : `Repair ${f.repairs.filter((r) => !r.requested).length + 1}/${limit}`;
+    const wf = featureWorkflow(ks, f);
+    const limit = this.repairLimitOf(f, ks);
+    // After a rework, repairs belong to its round, which has automatic cycles of its own.
+    const rework = f.reworks?.length || undefined;
+    const label = user.requested ? `Fix ${cycle}` : `Repair ${automaticRepairs(f) + 1}/${limit}`;
     const failures = failureList(record.verify, record.proofs);
     await this.update(f, { status: 'repairing' });
     this.status(id, `${label}: diagnosing ${failures.length} failure${failures.length === 1 ? '' : 's'}`);
@@ -974,8 +1263,9 @@ export class Coordinator {
       kind: 'diagnose',
       folderAlias: failingAlias,
       otherAliases: Object.keys(ks.folders).filter((a) => a !== failingAlias),
-      agentName: 'diagnoser',
-      prompt: diagnosisPrompt(spec, record.verify, record.proofs, f.repairs, user.note, await folderClaudeConfig(ks.folders[failingAlias]?.path)),
+      agentName: wf.diagnoser,
+      proofs: spec.proofs,
+      prompt: diagnosisPrompt(spec, record.verify, record.proofs, f.repairs, user.note, await folderClaudeConfig(ks.folders[failingAlias]?.path), featureMemory(f)),
       mode: 'read-only',
       ks,
       setups,
@@ -987,7 +1277,7 @@ export class Coordinator {
     } catch (err) {
       d = { diagnosis: diag.finalMessage.slice(0, 2000), strategy: '', folder: failingAlias, instructions: '' };
       f = await this.must(id);
-      f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: `(no usable diagnosis: ${(err as Error).message})`, folder: failingAlias, outcome: 'rejected', note: user.note, requested: user.requested });
+      f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: `(no usable diagnosis: ${(err as Error).message})`, folder: failingAlias, outcome: 'rejected', note: user.note, requested: user.requested, rework });
       await this.update(f, { repairs: f.repairs });
       if (user.requested) throw new StopError('failed', 'The diagnosis did not return a usable fix. Describe the problem in more detail and use Fix again.');
       return;
@@ -996,30 +1286,33 @@ export class Coordinator {
     f = await this.must(id);
     // A fix the user asked for is guided by their note, so it may revisit an earlier strategy.
     if (!user.requested && isRepeatedStrategy(d.strategy, f.repairs.map((r) => r.strategy))) {
-      f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: d.strategy, folder: d.folder, outcome: 'rejected' });
+      f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: d.strategy, folder: d.folder, outcome: 'rejected', rework });
       await this.update(f, { repairs: f.repairs });
       this.entry(id, 'status', `${label} rejected: it repeats an earlier strategy.`);
-      if (f.repairs.filter((r) => !r.requested).length >= limit) throw new StopError('failed', repairsExhausted(limit, record.reason));
+      if (automaticRepairs(f) >= limit) throw new StopError('failed', repairsExhausted(limit, record.reason));
       return this.repairCycle(busy, id, spec, ks, setups, record);
     }
-    f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: d.strategy, folder: d.folder, outcome: 'pending', note: user.note, requested: user.requested });
+    f.repairs.push({ cycle, diagnosis: d.diagnosis, strategy: d.strategy, folder: d.folder, outcome: 'pending', note: user.note, requested: user.requested, rework });
     await this.update(f, { repairs: f.repairs });
 
     this.status(id, `${label}: fixing in ${d.folder}: ${d.strategy}`);
-    const agentName = [...spec.tasks].reverse().find((t) => t.folder === d.folder)?.agent ?? 'coder';
+    const agentName = [...spec.tasks].reverse().find((t) => t.folder === d.folder)?.agent ?? wf.coder;
     // The fix continues the session that last worked in this folder with this agent (its task, or
     // an earlier fix), which already knows the code. A new session is used when there is none or it is gone.
     const continueFrom = repairSession(f.runs, d.folder, agentName);
     const claude = await folderClaudeConfig(ks.folders[d.folder]?.path);
-    const base = { kind: 'fix' as RunKind, folderAlias: d.folder, otherAliases: Object.keys(ks.folders).filter((a) => a !== d.folder), agentName, mode: 'write' as const, ks, setups };
+    // The fix checks its own work the way a task does, before Kode-S proves the whole feature again.
+    const checks = this.selfChecks(busy, f, spec, ks, setups, d.folder);
+    const base = { kind: 'fix' as RunKind, round: cycle, folderAlias: d.folder, otherAliases: Object.keys(ks.folders).filter((a) => a !== d.folder), agentName, mode: 'write' as const, ks, setups, extra: checks.extra };
+    const memory = featureMemory(f, d.folder);
     let fix = await this.runAgent(busy, f, {
       ...base,
-      prompt: fixPrompt(spec, d, cycle, failures, user.note, claude, { continued: !!continueFrom }),
+      prompt: fixPrompt(spec, d, cycle, failures, user.note, claude, { continued: !!continueFrom, memory, ...checks.prompt }),
       resumeSessionId: continueFrom,
     });
     if (continueFrom && fix.status === 'failed' && !fix.finalMessage && !busy.cancelReason) {
       this.status(id, `${label}: the earlier session could not be continued; fixing in a new session`);
-      fix = await this.runAgent(busy, await this.must(id), { ...base, prompt: fixPrompt(spec, d, cycle, failures, user.note, claude) });
+      fix = await this.runAgent(busy, await this.must(id), { ...base, prompt: fixPrompt(spec, d, cycle, failures, user.note, claude, { memory, ...checks.prompt }) });
     }
     if (fix.status !== 'completed') {
       f = await this.must(id);
@@ -1030,12 +1323,104 @@ export class Coordinator {
     }
   }
 
+  /**
+   * How a task or fix in one folder checks its own work:
+   * - the check tool, when the folder declares commands: Claude runs them without asking the user
+   *   and gets back only what failed;
+   * - the finish check, with proof and unless `kodeS.finishChecks` is 0: before the run may finish,
+   *   Kode-S runs the folder's verify commands and the tests the spec requires there, and sends the
+   *   failures back (at most that many times) while the session still has the code in context;
+   * - the shell guard: shell edits and wrapped declared commands are refused with what to use instead.
+   */
+  private selfChecks(
+    busy: Busy,
+    f: Feature,
+    spec: Spec,
+    ks: Kodespace,
+    setups: Record<string, FolderSetup | undefined>,
+    alias: string,
+    finishWithTests = true,
+    /** A task that writes the tests first: its finish check expects them to fail. */
+    first: { failingFirst?: boolean; bug?: boolean } = {},
+  ): { extra: RunExtras; prompt: PromptProofOptions } {
+    const setup = setups[alias];
+    const folder = ks.folders[alias];
+    const declared: DeclaredCommand[] = setup ? Object.entries(setup.commands).map(([name, c]) => ({ name, run: c.run })) : [];
+    if (!setup || !folder || declared.length === 0) {
+      return { extra: { guardCommand: (c) => guardShellCommand(c, declared, false) }, prompt: {} };
+    }
+    const checker = new FolderChecker({
+      runner: this.d.runner,
+      proof: this.d.proof,
+      folderAlias: alias,
+      folderPath: folder.path,
+      setup,
+      proofs: f.skipProof ? [] : spec.proofs.filter((p) => p.folder === alias),
+      finishWithTests,
+      // A folder as it was when the last proof passed needs no checks (a rework that left it alone).
+      provenAt: f.proof?.passed ? f.proof.fingerprints[alias] : undefined,
+      onCommand: (t) => this.entry(f.id, 'command', t),
+      onOutput: (t) => this.entry(f.id, 'output', t, alias, true),
+      redact: (t) => this.d.redactor.redact(t),
+    });
+    const extra: RunExtras = {
+      tools: [checkTool(checker, busy.abort.signal)],
+      guardCommand: (c) => guardShellCommand(c, declared, true),
+    };
+    const limit = finishCheckLimit(this.d.settings().finishChecks);
+    if (first.failingFirst) {
+      // The tests this task writes must exist and fail before the change.
+      const required = (spec.proofs ?? []).filter((p) => p.folder === alias);
+      const failingFirst = !f.skipProof && limit > 0 && required.length > 0;
+      if (failingFirst) {
+        let round = 0;
+        extra.beforeFinishTimeoutSeconds = checker.finishTimeoutSeconds();
+        extra.beforeFinish = async (signal) => {
+          if (round >= limit || busy.abort.signal.aborted) return undefined;
+          round++;
+          this.status(f.id, `Checking that the new tests in ${alias} fail before the ${first.bug ? 'fix' : 'change'}`);
+          const r = await checker.failingFirstCheck(AbortSignal.any([signal, busy.abort.signal]), first.bug);
+          if (r.cancelled) return undefined;
+          if (r.passed) {
+            this.entry(f.id, 'status', `The new tests in ${alias} fail, as they should`);
+            return undefined;
+          }
+          this.entry(f.id, 'status', `Not every new test in ${alias} fails yet: Claude was sent back to fix the tests (${round} of ${limit})`);
+          return failingFirstMessage(r.text, round, limit, first.bug);
+        };
+      }
+      return { extra, prompt: { checkCommands: declared.map((d) => d.name), finishCheck: failingFirst, failingFirst: true } };
+    }
+    const finishCheck = !f.skipProof && limit > 0 && checker.finishPlan().length > 0;
+    if (finishCheck) {
+      let round = 0;
+      extra.beforeFinishTimeoutSeconds = checker.finishTimeoutSeconds();
+      extra.beforeFinish = async (signal) => {
+        // Past the limit, the run finishes and Kode-S's proof decides.
+        if (round >= limit || busy.abort.signal.aborted) return undefined;
+        round++;
+        this.status(f.id, `Checking ${alias} before the run finishes: ${finishWithTests ? 'build and required tests' : 'build'}`);
+        const r = await checker.finishCheck(AbortSignal.any([signal, busy.abort.signal]));
+        if (r.cancelled) return undefined;
+        if (r.passed) {
+          this.entry(f.id, 'status', r.unchanged ? `Nothing changed in ${alias} since the last proof passed: no checks needed` : `Checks pass in ${alias}`);
+          return undefined;
+        }
+        this.entry(f.id, 'status', `Checks fail in ${alias}: Claude was sent back to fix them (${round} of ${limit})`);
+        return finishCheckMessage(r.text, round, limit);
+      };
+    }
+    return { extra, prompt: { checkCommands: declared.map((d) => d.name), finishCheck, finishCheckTests: finishWithTests } };
+  }
+
   private async runAgent(
     busy: Busy,
     f: Feature,
     o: {
       kind: RunKind;
       taskId?: string;
+      /** A fix: its repair cycle. A rework: its round. */
+      round?: number;
       folderAlias: string;
       otherAliases: string[];
       agentName: string;
@@ -1044,12 +1429,19 @@ export class Coordinator {
       ks: Kodespace;
       setups: Record<string, FolderSetup | undefined>;
       resumeSessionId?: string;
+      /** Kode-S's tools and hooks for the run. */
+      extra?: RunExtras;
+      /** The spec's proofs: the tests a read-only run's run_command tool reports on. */
+      proofs?: readonly SpecProof[];
     },
   ): Promise<AgentRunResult> {
     const agent = o.ks.agents[o.agentName];
     if (!agent) throw new StopError('blocked', `The agent "${o.agentName}" does not exist in the kodespace.`);
     const folder = o.ks.folders[o.folderAlias];
     if (!folder) throw new StopError('blocked', `The folder "${o.folderAlias}" is not in the kodespace.`);
+    // The MCP servers the agent was given, with their environment references filled in.
+    const mcp = resolveMcpServers(o.ks, agent.mcp ?? []);
+    if (mcp.problems.length) throw new StopError('blocked', `${mcp.problems.join(' ')} Set it, or edit the agent "${o.agentName}".`);
 
     const known = await this.knownModels();
     const runModel = this.resolveModel(agent.model);
@@ -1068,6 +1460,7 @@ export class Coordinator {
 
     const setup = o.setups[o.folderAlias];
     const allowedCommands = o.mode === 'write' && setup ? Object.values(setup.commands).map((c) => c.run) : [];
+    const { tools, note, web } = this.agentTools(busy, f.id, agent, o);
     const spec: AgentRunSpec = {
       folder: folder.path,
       otherFolders: o.otherAliases.map((a) => o.ks.folders[a]?.path).filter((p): p is string => !!p),
@@ -1078,13 +1471,18 @@ export class Coordinator {
       maxBudgetUsd,
       timeoutMinutes,
       resumeSessionId: o.resumeSessionId,
-      role: f.skipProof ? KODE_S_ROLE_NO_PROOF : KODE_S_ROLE,
+      role: [f.skipProof ? KODE_S_ROLE_NO_PROOF : KODE_S_ROLE, note].filter(Boolean).join('\n\n'),
+      ...o.extra,
+      tools: tools.length ? tools : undefined,
+      ...(web ? { web: true } : {}),
+      ...(Object.keys(mcp.servers).length ? { mcpServers: mcp.servers } : {}),
     };
 
     const label = `${o.kind === 'task' ? o.taskId : o.kind} · ${o.folderAlias} · ${o.agentName} (${agent.model}, ${agent.effort})`;
     const record: TaskRun = {
       kind: o.kind,
       taskId: o.taskId,
+      round: o.round,
       agent: o.agentName,
       folder: o.folderAlias,
       model: agent.model,
@@ -1168,7 +1566,7 @@ export class Coordinator {
     if (result.usage) record.usage = result.usage;
     record.endedAt = nowIso();
     record.error = result.error ? this.d.redactor.redact(result.error) : undefined;
-    if (o.kind === 'task' || o.kind === 'fix') record.handoff = this.d.redactor.redact(extractHandoff(result.finalMessage));
+    if (WRITE_KINDS.includes(o.kind)) record.handoff = this.d.redactor.redact(runHandoff(result.finalMessage, result.handoffMessage));
     const cur = await this.must(f.id);
     await this.update(cur, { runs: cur.runs, costUsd: round(cur.costUsd + result.costUsd) });
     this.entry(
@@ -1179,6 +1577,52 @@ export class Coordinator {
     );
     if (result.finalMessage) this.entry(f.id, 'text', result.finalMessage, label);
     return result;
+  }
+
+  /**
+   * The tools the agent was given (`tools` on its profile) for one run, with the run's own Kode-S
+   * tools: `git` in any run, `run_command` in a read-only run (write runs have their folder's
+   * commands anyway), and web access. Also the note that tells Claude about them.
+   */
+  private agentTools(
+    busy: Busy,
+    featureId: string,
+    agent: Kodespace['agents'][string],
+    o: { mode: 'read-only' | 'write'; ks: Kodespace; setups: Record<string, FolderSetup | undefined>; folderAlias: string; extra?: RunExtras; proofs?: readonly SpecProof[] },
+  ): { tools: KodesTool[]; note: string; web: boolean } {
+    const grants = runGrants(agent.tools, o.mode);
+    const tools: KodesTool[] = [...(o.extra?.tools ?? [])];
+    if (grants.git) tools.push(gitTool(Object.fromEntries(Object.entries(o.ks.folders).map(([a, x]) => [a, x.path])), this.d.runner, busy.abort.signal, o.folderAlias));
+    let runCommand = false;
+    if (grants.runCommand) {
+      const checkers: Record<string, FolderChecker> = {};
+      for (const [alias, x] of Object.entries(o.ks.folders)) {
+        const setup = o.setups[alias];
+        if (!setup || Object.keys(setup.commands).length === 0) continue;
+        checkers[alias] = new FolderChecker({
+          runner: this.d.runner,
+          proof: this.d.proof,
+          folderAlias: alias,
+          folderPath: x.path,
+          setup,
+          proofs: (o.proofs ?? []).filter((p) => p.folder === alias),
+          onCommand: (t) => this.entry(featureId, 'command', t),
+          onOutput: (t) => this.entry(featureId, 'output', t, alias, true),
+          redact: (t) => this.d.redactor.redact(t),
+        });
+      }
+      if (Object.keys(checkers).length) {
+        tools.push(runCommandTool(checkers, busy.abort.signal));
+        runCommand = true;
+      }
+    }
+    const note = toolsNote({ git: grants.git, runCommand, web: grants.web, mcp: agent.mcp });
+    return { tools, note, web: grants.web };
+  }
+
+  /** The automatic repair cycles of a feature: its workflow's, else the setting. */
+  private repairLimitOf(f: Feature, ks: Kodespace): number {
+    return repairLimit(featureWorkflow(ks, f).repairCycles ?? this.d.settings().maxRepairCycles);
   }
 
   private onAgentEvent(featureId: string, ev: AgentEvent, label: string, baseCost: number, priorSessionCost = 0): void {
@@ -1377,11 +1821,96 @@ export function describeDecision(d: Decision, scope: 'task' | 'chat' = 'task'): 
 }
 
 /**
- * The session a repair fix continues: the newest completed task or fix run in that folder by that
- * agent, which already knows the code. Undefined when there is none (the fix starts a new session).
+ * What the feature's completed tasks, fixes and reworks said they did, oldest first (in one folder,
+ * when given). Later runs get it, so work is handed on past fixes and reworks too.
+ */
+export function workLog(f: Pick<Feature, 'runs' | 'reworks'>, folder?: string): WorkNote[] {
+  return f.runs
+    .filter((r) => WRITE_KINDS.includes(r.kind) && r.status === 'completed' && (!folder || r.folder === folder))
+    .map((r) => ({ label: workLabel(r, f.reworks), folder: r.folder, handoff: r.handoff ?? '' }));
+}
+
+function workLabel(r: TaskRun, reworks: Feature['reworks']): string {
+  if (r.kind === 'task') return r.taskId ?? 'Task';
+  if (r.kind === 'fix') return r.round ? `Fix (repair ${r.round})` : 'Fix';
+  const request = r.round ? reworks?.[r.round - 1]?.request : undefined;
+  return `${r.round ? `Rework ${r.round}` : 'Rework'}${request ? ` ("${request.replace(/\s+/g, ' ').trim().slice(0, 120)}")` : ''}`;
+}
+
+/** What a diagnosis or a fix in a new session gets beyond the spec: the work so far, the user's rework and answers. */
+export function featureMemory(f: Pick<Feature, 'runs' | 'reworks' | 'answers'>, folder?: string): FeatureMemory {
+  return { work: workLog(f, folder), reworks: (f.reworks ?? []).map((r) => r.request), answers: f.answers };
+}
+
+/** What a task retried in a new session is told about the attempt that was interrupted. */
+function interruptedNote(previous: TaskRun | undefined): string {
+  const last = previous?.handoff?.trim();
+  return [
+    'An earlier attempt at this task was interrupted and may have left partial changes. Inspect the folder and complete the work.',
+    last ? `Its last message was:\n> ${last.replace(/\n/g, '\n> ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** Whether a task of the feature has been implemented (a completed run). */
+function taskDone(f: Pick<Feature, 'runs'>, taskId: string): boolean {
+  return f.runs.some((r) => r.kind === 'task' && r.taskId === taskId && r.status === 'completed');
+}
+
+/** What a re-plan tells the planner about the tasks already implemented. */
+export function doneTasksNote(ids: string[]): string {
+  return `Tasks ${ids.join(', ')} are already implemented. Keep them in the spec unchanged, with the same IDs (Kode-S does not run them again), and put all new work in new tasks with new IDs.`;
+}
+
+/** A re-planned spec may not change a task that is already implemented: Kode-S would not run it again. */
+export function changedDoneTasks(done: readonly SpecTask[], spec: Spec): string[] {
+  return done
+    .filter((d) => {
+      const t = spec.tasks.find((x) => x.id === d.id);
+      return !!t && (t.folder !== d.folder || t.instructions.trim() !== d.instructions.trim());
+    })
+    .map((d) => `Task ${d.id} is already implemented, so Kode-S does not run it again, but this spec changes it. Keep ${d.id} as it was, and put the new work in a new task with a new ID.`);
+}
+
+/** The runs that change code: a task, a fix, and a rework. */
+const WRITE_KINDS: readonly RunKind[] = ['task', 'fix', 'rework'];
+
+/** Automatic repair cycles used so far: since the approval, or since the last rework when there is one. */
+export function automaticRepairs(f: Pick<Feature, 'repairs' | 'reworks'>): number {
+  const round = f.reworks?.length || undefined;
+  return f.repairs.filter((r) => !r.requested && r.rework === round).length;
+}
+
+/**
+ * The review a feature gets when it finishes: it waits for the user, unless they accepted it
+ * before and Claude has changed nothing since (a re-verification after the source went stale).
+ */
+export function reviewAfterFinish(f: Pick<Feature, 'review' | 'acceptedAt' | 'runs'>): 'pending' | 'accepted' {
+  const changedSince = (at: string) => f.runs.some((r) => WRITE_KINDS.includes(r.kind) && r.startedAt > at);
+  return f.review === 'accepted' && f.acceptedAt && !changedSince(f.acceptedAt) ? 'accepted' : 'pending';
+}
+
+/**
+ * The review of a feature that just finished: a workflow without review accepts it at once;
+ * otherwise it waits for the user (see reviewAfterFinish).
+ */
+export function finishedReview(f: Pick<Feature, 'review' | 'acceptedAt' | 'runs'>, wf: Pick<ResolvedWorkflow, 'review'>): Pick<Feature, 'review' | 'acceptedAt'> {
+  if (!wf.review) return { review: 'accepted', acceptedAt: nowIso() };
+  return { review: reviewAfterFinish(f) };
+}
+
+/** What prompts need to know about a workflow. */
+export function promptWorkflow(wf: ResolvedWorkflow): PromptWorkflow {
+  return { kind: wf.kind, title: wf.title, testsFirst: wf.testsFirst, coder: wf.coder, ...(wf.instructions ? { instructions: wf.instructions } : {}) };
+}
+
+/**
+ * The session a fix or a rework continues: the newest completed task, fix or rework run in that
+ * folder by that agent, which already knows the code. Undefined when there is none (a new session).
  */
 export function repairSession(runs: readonly TaskRun[], folder: string, agent: string): string | undefined {
-  return [...runs].reverse().find((r) => (r.kind === 'task' || r.kind === 'fix') && r.folder === folder && r.agent === agent && r.status === 'completed' && !!r.sessionId)?.sessionId;
+  return [...runs].reverse().find((r) => WRITE_KINDS.includes(r.kind) && r.folder === folder && r.agent === agent && r.status === 'completed' && !!r.sessionId)?.sessionId;
 }
 
 /** Cost already recorded for a session by earlier runs of this feature (0 for a new session). */

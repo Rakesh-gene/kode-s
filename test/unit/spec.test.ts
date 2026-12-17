@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createKodespace, addFolder, upsertAgent } from '../../src/core/kodespace';
 import { approvalHash, extractJson, NO_PROOF_IN_SPEC, parseSpec, setupAdditions, validateSpec, withoutProofs } from '../../src/core/spec';
-import { diagnosisPrompt, fixPrompt, folderClaudeSection, isRepeatedStrategy, parseDiagnosis, planningPrompt, SPEC_SCHEMA_NO_PROOF, specCorrectionPrompt, taskPrompt } from '../../src/core/prompts';
+import { answersSection, diagnosisPrompt, extractHandoff, fixPrompt, runHandoff, workSection, folderClaudeSection, isRepeatedStrategy, parseDiagnosis, planningPrompt, reworkPrompt, SPEC_SCHEMA_NO_PROOF, specCorrectionPrompt, taskPrompt } from '../../src/core/prompts';
 import type { FolderSetup, Spec } from '../../src/core/types';
 import { CHANGE, crit } from './helpers';
 
@@ -215,5 +215,85 @@ describe('prompts', () => {
     expect(() => parseDiagnosis('{"diagnosis":"d"}')).toThrow();
     expect(isRepeatedStrategy('Fix the off-by-one in multiply', ['fix the off by one in multiply'])).toBe(true);
     expect(isRepeatedStrategy('Rewrite the parser to handle negative numbers', ['fix the off by one in multiply'])).toBe(false);
+  });
+});
+
+describe('the rework prompt', () => {
+  it('a new session gets the feature: its criteria and what its tasks did in the folder', () => {
+    const p = reworkPrompt(spec, 'Show the product in bold.', {
+      round: 2,
+      folder: 'app',
+      folders: ['app'],
+      continued: false,
+      work: [{ label: 'T1', folder: 'app', handoff: 'multiply in src/math.js' }],
+      answers: [{ question: 'Integers only?', answer: 'Yes' }],
+      checkCommands: ['test'],
+      finishCheck: true,
+    });
+    expect(p).toMatch(/^The feature "Multiply" is implemented and proven\. The user reviewed it and asks for more work: rework 2, in folder "app"\./);
+    expect(p).toContain('Acceptance criteria:\n- C1: The system SHALL make sure that multiply(a, b) returns the product.\n- C2: The system SHALL');
+    expect(p).toContain('What was done in "app" so far (oldest first):\n- T1 in app: multiply in src/math.js');
+    expect(p).toContain("## The user's answers to earlier questions\nThe user answered these during this feature. They still hold unless the spec says otherwise.\n- Integers only?\n  Answer: Yes");
+    expect(p).toContain('## Tests the spec requires in "app"\n- multiply multiplies\n- page shows product');
+    expect(p).toContain('## Check your work as you go');
+    expect(p).toMatch(/HANDOFF:" and a short summary of exactly what you changed\.$/);
+  });
+});
+
+describe('handing work on between runs', () => {
+  it('a handoff is the text after the last HANDOFF:, or the end of a message without one', () => {
+    expect(extractHandoff('Done.\nHANDOFF: added multiply')).toBe('added multiply');
+    expect(extractHandoff('x'.repeat(3000) + ' the end')).toMatch(/^….* the end$/);
+    expect(extractHandoff('x'.repeat(3000)).length).toBe(1500);
+  });
+
+  it('when the finish check sent Claude back after its HANDOFF, the handoff keeps it and adds what came after', () => {
+    const before = 'All done.\nHANDOFF: Added PUT /api/auth/password, returns 204; tests in PasswordChangeTests.cs.';
+    expect(runHandoff('Fixed the failing assertion; checks pass now.', before)).toBe(
+      "Added PUT /api/auth/password, returns 204; tests in PasswordChangeTests.cs. Then, after Kode-S's checks: Fixed the failing assertion; checks pass now.",
+    );
+    // A new HANDOFF in the final message wins.
+    expect(runHandoff('HANDOFF: everything, again', before)).toBe('everything, again');
+    expect(runHandoff('Done.\nHANDOFF: only this')).toBe('only this');
+  });
+
+  it('the record of earlier work keeps the newest notes when it is long', () => {
+    const notes = Array.from({ length: 12 }, (_, i) => ({ label: `T${i + 1}`, folder: 'app', handoff: 'y'.repeat(1400) }));
+    const text = workSection('## Notes', notes);
+    expect(text).toMatch(/^## Notes\n- \(7 earlier notes left out\)\n- T8 in app: /);
+    expect(text).toContain('- T12 in app: ');
+    expect(workSection('## Notes', [])).toBe('');
+    expect(answersSection([])).toBe('');
+  });
+
+  it('a task gets the user\'s answers and the notes from all earlier work', () => {
+    const p = taskPrompt(spec, spec.tasks[0], ks, [{ label: 'Fix (repair 1)', folder: 'app', handoff: 'multiply now uses *' }], undefined, undefined, undefined, { answers: [{ question: 'Integers only?', answer: 'Yes' }] });
+    expect(p).toContain("## The user's answers to earlier questions");
+    expect(p).toContain('## Notes from earlier work (oldest first)\n- Fix (repair 1) in app: multiply now uses *');
+  });
+
+  it('a diagnosis knows what was done, the rework the user asked for and their answers', () => {
+    const p = diagnosisPrompt(spec, [], [], [], undefined, undefined, {
+      work: [{ label: 'T1', folder: 'app', handoff: 'added multiply' }, { label: 'Rework 1 ("Round to 2 decimals")', folder: 'app', handoff: 'rounds now' }],
+      reworks: ['Round to 2 decimals'],
+      answers: [{ question: 'Integers only?', answer: 'No' }],
+    });
+    expect(p).toContain("## What has been done so far (each run's handoff, oldest first)\n- T1 in app: added multiply\n- Rework 1 (\"Round to 2 decimals\") in app: rounds now");
+    expect(p).toContain('## Changes the user asked for after reviewing (keep them)\n- Rework 1: Round to 2 decimals');
+    expect(p).toContain("the test's expectation is what needs to change");
+    expect(p).toContain('Answer: No');
+  });
+
+  it('a fix in a new session gets the record of its folder; a continued one does not need it', () => {
+    const d = { diagnosis: 'wrong', strategy: 'use *', folder: 'app', instructions: 'use *' };
+    const memory = { work: [{ label: 'T1', folder: 'app', handoff: 'added multiply in src/math.js' }], reworks: [], answers: [] };
+    expect(fixPrompt(spec, d, 1, [], undefined, undefined, { memory })).toContain('## What earlier runs did in "app" (oldest first)\n- T1 in app: added multiply in src/math.js');
+    expect(fixPrompt(spec, d, 1, [], undefined, undefined, { memory, continued: true })).not.toContain('What earlier runs did');
+  });
+
+  it('a re-plan gets the user\'s earlier answers, and the planner is told to write decisions into the spec', () => {
+    const p = planningPrompt('Add multiply', ks, setups, 'Also divide', spec, {}, {}, { answers: [{ question: 'Integers only?', answer: 'Yes' }] });
+    expect(p).toContain("## The user's answers to earlier questions");
+    expect(p).toContain("Write every decision from the user's answers into the spec");
   });
 });

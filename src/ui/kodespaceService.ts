@@ -8,17 +8,23 @@ import {
   agentDeleteBlocker,
   createKodespace,
   deleteAgent,
+  deleteMcpServer,
   duplicateAgentName,
+  parseMcpServer,
   removeFolder,
   suggestAlias,
   upsertAgent,
+  upsertMcpServer,
   validateAgentName,
   validateAlias,
+  validateMcpServerName,
+  withRoleAgents,
 } from '../core/kodespace';
+import { deleteWorkflow, resetWorkflow, upsertWorkflow } from '../core/workflows';
 import type { KodespaceRegistry, SavedKodespace } from '../core/kodespaceRegistry';
 import type { Store } from '../core/store';
 import { withTimeout, writeFileAtomic } from '../core/util';
-import type { AgentProfile, Effort, FolderSetup, Kodespace, Spec } from '../core/types';
+import type { AgentProfile, Effort, FolderSetup, Kodespace, McpServerConfig, Spec, Workflow } from '../core/types';
 import { EFFORTS } from '../core/types';
 import type { Ui } from './ui';
 
@@ -46,6 +52,8 @@ export interface KodespaceServiceDeps {
   afterSwitch: () => Promise<void>;
   /** Storage folders used before kodespaces were saved by name; the first holding a kodespace is migrated once. */
   legacyDirs?: string[];
+  /** How many unfinished features follow a workflow (it can't be deleted while any does). */
+  workflowInUse?: (name: string) => Promise<number>;
 }
 
 const STATE_KEY = 'kodeS.kodespaceId';
@@ -130,7 +138,14 @@ export class KodespaceService {
       await this.registry.markOpened(id);
     }
     if (remember) await this.d.state.update(STATE_KEY, id);
-    this.ks = id ? await this.store.readKodespace() : undefined;
+    let ks = id ? await this.store.readKodespace() : undefined;
+    // A kodespace made before bug fixes gets the investigator the bug workflow plans with.
+    if (ks) {
+      const full = withRoleAgents(ks, this.defaults());
+      if (full !== ks) await this.store.writeKodespace(full);
+      ks = full;
+    }
+    this.ks = ks;
     await vscode.commands.executeCommand('setContext', 'kodeS.hasKodespace', !!this.ks);
     await this.d.afterSwitch();
     this.changed.fire();
@@ -238,6 +253,8 @@ export class KodespaceService {
       name: data.name ?? path.basename(target, path.extname(target)),
       folders: data.folders,
       agents: data.agents ?? createKodespace('x', [], this.defaults()).agents,
+      ...(data.workflows ? { workflows: data.workflows } : {}),
+      ...(data.mcp_servers ? { mcp_servers: data.mcp_servers } : {}),
     });
     return true;
   }
@@ -490,6 +507,8 @@ export class KodespaceService {
           instructions,
           budget_usd: budget === '' ? undefined : Number(budget),
           timeout_minutes: timeout === '' ? undefined : Number(timeout),
+          tools: existing?.tools,
+          mcp: existing?.mcp,
         },
         name,
       ),
@@ -514,6 +533,108 @@ export class KodespaceService {
     }
     if (confirm && (await this.ui.warn(`Delete the agent "${name}"?`, 'Delete')) !== 'Delete') return false;
     await this.save(deleteAgent(ks, name, specs));
+    return true;
+  }
+
+  // ---- workflows
+
+  /** Adds or changes a workflow (`name` is its name before the change, if any). */
+  async editWorkflow(name: string | undefined, preset: { name: string; workflow: Workflow }): Promise<boolean> {
+    await this.save(upsertWorkflow(this.require(), preset.name, preset.workflow, name));
+    return true;
+  }
+
+  /** Puts a built-in workflow back to its defaults. */
+  async resetWorkflow(name: string): Promise<void> {
+    await this.save(resetWorkflow(this.require(), name));
+  }
+
+  async deleteWorkflow(name: string, confirm = true): Promise<boolean> {
+    const ks = this.require();
+    const inUse = (await this.d.workflowInUse?.(name)) ?? 0;
+    let next: Kodespace;
+    try {
+      next = deleteWorkflow(ks, name, inUse);
+    } catch (err) {
+      await this.ui.error(`Can't delete: ${(err as Error).message}`);
+      return false;
+    }
+    if (confirm && (await this.ui.warn(`Delete the workflow "${name}"?`, 'Delete')) !== 'Delete') return false;
+    await this.save(next);
+    return true;
+  }
+
+  // ---- MCP servers
+
+  /**
+   * Adds an MCP server agents can be given: one found in a folder's .mcp.json, or one the user
+   * pastes as JSON. A preset saves directly (tests and scripts).
+   */
+  async addMcpServer(preset?: { name: string; server: McpServerConfig }): Promise<string | undefined> {
+    const ks = this.require();
+    if (preset) {
+      await this.save(upsertMcpServer(ks, preset.name, preset.server));
+      return preset.name;
+    }
+    type Item = vscode.QuickPickItem & { name?: string; server?: McpServerConfig };
+    const found: Item[] = [];
+    for (const [alias, f] of Object.entries(ks.folders)) {
+      let json: { mcpServers?: Record<string, unknown> } | undefined;
+      try {
+        json = JSON.parse(await fs.readFile(path.join(f.path, '.mcp.json'), 'utf8')) as { mcpServers?: Record<string, unknown> };
+      } catch {
+        continue;
+      }
+      for (const [name, cfg] of Object.entries(json?.mcpServers ?? {})) {
+        try {
+          found.push({ label: name, description: `${alias}/.mcp.json`, name, server: parseMcpServer(cfg) });
+        } catch {
+          // Not a server Kode-S can run; it is not offered.
+        }
+      }
+    }
+    const paste: Item = { label: '$(json) Paste a server as JSON…' };
+    const pick = found.length ? await this.ui.pick([...found, paste], { placeHolder: 'MCP server to add (from the folders’ .mcp.json, or your own)' }) : paste;
+    if (!pick) return undefined;
+    let server = pick.server;
+    if (!server) {
+      const text = await this.ui.inputBox({
+        title: 'Add MCP server',
+        prompt: 'The server as JSON, as in .mcp.json: {"command": "npx", "args": ["-y", "…"]}, or {"type": "http", "url": "https://…"}. Write secrets as ${env:NAME}.',
+        validateInput: (v) => {
+          try {
+            parseMcpServer(JSON.parse(v));
+            return undefined;
+          } catch (err) {
+            return (err as Error).message;
+          }
+        },
+      });
+      if (!text) return undefined;
+      server = parseMcpServer(JSON.parse(text));
+    }
+    const name = await this.ui.inputBox({
+      title: 'MCP server name',
+      prompt: 'The name agents know it by (its tools are named mcp__<name>__<tool>).',
+      value: pick.name ?? '',
+      validateInput: (v) => validateMcpServerName(v) ?? (this.require().mcp_servers?.[v] ? 'An MCP server with this name exists.' : undefined),
+    });
+    if (!name) return undefined;
+    await this.save(upsertMcpServer(this.require(), name, server));
+    return name;
+  }
+
+  async removeMcpServer(name: string, confirm = true): Promise<boolean> {
+    const ks = this.require();
+    let next: Kodespace;
+    try {
+      next = deleteMcpServer(ks, name);
+    } catch (err) {
+      await this.ui.error(`Can't remove: ${(err as Error).message}`);
+      return false;
+    }
+    if (confirm && (await this.ui.warn(`Remove the MCP server "${name}" from the kodespace?`, 'Remove')) !== 'Remove') return false;
+    await this.save(next);
     return true;
   }
 

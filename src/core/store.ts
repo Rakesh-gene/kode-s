@@ -74,7 +74,13 @@ export class Store {
     if (text === undefined) return undefined;
     const data = YAML.parse(text) as Kodespace | null;
     if (!data) return undefined;
-    return { name: data.name ?? 'kodespace', folders: data.folders ?? {}, agents: data.agents ?? {} };
+    return {
+      name: data.name ?? 'kodespace',
+      folders: data.folders ?? {},
+      agents: data.agents ?? {},
+      ...(data.workflows && typeof data.workflows === 'object' ? { workflows: data.workflows } : {}),
+      ...(data.mcp_servers && typeof data.mcp_servers === 'object' ? { mcp_servers: data.mcp_servers } : {}),
+    };
   }
 
   async writeKodespace(ks: Kodespace): Promise<void> {

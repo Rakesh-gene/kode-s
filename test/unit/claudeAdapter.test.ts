@@ -1,8 +1,12 @@
+import * as fs from 'node:fs';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
-import type { AgentEvent, AgentRequest, AgentRunSpec } from '../../src/core/agent';
-import { ClaudeAdapter, bashRule, buildOptions, ruleRoot, type QueryFn } from '../../src/core/claudeAdapter';
+import type { AgentEvent, AgentRequest, AgentRunSpec, KodesTool } from '../../src/core/agent';
+import { ClaudeAdapter, bashRule, buildOptions, kodesMcpServer, ruleRoot, toolShape, type QueryFn } from '../../src/core/claudeAdapter';
 
 const KEY = 'sk-ant-api03-TESTKEYTESTKEYTESTKEYTESTKEY';
 const root = process.platform === 'win32' ? 'C:\\work' : '/work';
@@ -448,4 +452,205 @@ describe('ClaudeAdapter runs (recorded streams)', () => {
     expect(r.status).toBe('failed');
     expect(r.error).toMatch(/^API Error: Connection error\. The Claude runtime used proxy http:\/\/proxy\.corp\.example:8080 \(from kodeS\.proxy\)/);
   });
+});
+
+describe("Kode-S's own tools and hooks", () => {
+  const ac = new AbortController();
+  const canUseTool = async () => ({ behavior: 'allow' as const });
+  const tool: KodesTool = {
+    name: 'check',
+    description: 'Run a declared command',
+    params: {
+      command: { type: 'string', description: 'which', values: ['build', 'test'] },
+      tests: { type: 'string[]', description: 'ids', optional: true },
+      spec: { type: 'object', description: 'a spec', optional: true },
+      note: { type: 'string', description: 'free text', optional: true },
+    },
+    run: async (args) => ({ text: `ran ${String(args.command)}` }),
+  };
+
+  it('the tools become the in-process MCP server "kodes", always loaded', async () => {
+    const sdk = await import('@anthropic-ai/claude-agent-sdk');
+    const server = kodesMcpServer([tool], sdk);
+    expect(server).toMatchObject({ type: 'sdk', name: 'kodes' });
+    const shape = toolShape(tool.params);
+    expect(shape.command.safeParse('build').success).toBe(true);
+    expect(shape.command.safeParse('deploy').success).toBe(false);
+    expect(shape.tests.safeParse(undefined).success).toBe(true);
+    expect(shape.tests.safeParse(['a', 'b']).success).toBe(true);
+    expect(shape.spec.safeParse({ title: 'x', tasks: [] }).success).toBe(true);
+    expect(shape.note.safeParse('anything').success).toBe(true);
+    const o = buildOptions(runSpec('read-only', { tools: [tool] }), cfg, { abortController: ac, canUseTool, mcpServer: server });
+    expect(o.mcpServers).toEqual({ kodes: server });
+    // Allowed in canUseTool, not by a bare allowedTools entry (the SDK warns about those).
+    expect(o.allowedTools).toEqual(['Read', 'Glob', 'Grep', 'Skill']);
+  });
+
+  it('the finish check is a Stop hook: failures block with the text, a pass or an error lets the run finish', async () => {
+    let answer: string | undefined = 'Kode-S ran the checks and they fail';
+    const o = buildOptions(runSpec('write', { beforeFinish: async () => answer, beforeFinishTimeoutSeconds: 1234 }), cfg, { abortController: ac, canUseTool });
+    expect(o.hooks?.Stop?.[0].timeout).toBe(1234);
+    const stop = o.hooks!.Stop![0].hooks[0];
+    const input = { hook_event_name: 'Stop', stop_hook_active: false } as never;
+    expect(await stop(input, undefined, { signal: ac.signal })).toEqual({ decision: 'block', reason: 'Kode-S ran the checks and they fail' });
+    answer = undefined;
+    expect(await stop(input, undefined, { signal: ac.signal })).toEqual({});
+    const failing = buildOptions(runSpec('write', { beforeFinish: async () => Promise.reject(new Error('boom')) }), cfg, { abortController: ac, canUseTool });
+    expect(await failing.hooks!.Stop![0].hooks[0](input, undefined, { signal: ac.signal })).toEqual({});
+    // Without a finish check there is no Stop hook.
+    expect(buildOptions(runSpec('write'), cfg, { abortController: ac, canUseTool }).hooks?.Stop).toBeUndefined();
+  });
+
+  it('the shell guard is a PreToolUse hook on Bash next to the edit guard', async () => {
+    const o = buildOptions(runSpec('write', { guardCommand: (c) => (c.startsWith('sed -i') ? 'use Edit' : undefined) }), cfg, { abortController: ac, canUseTool });
+    expect(o.hooks?.PreToolUse?.map((m) => m.matcher)).toEqual(['Edit|Write|MultiEdit|NotebookEdit', 'Bash']);
+    const bash = o.hooks!.PreToolUse![1].hooks[0];
+    const call = (command: string) => bash({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } } as never, 't', { signal: ac.signal });
+    expect(await call('sed -i s/a/b/ x')).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'use Edit' } });
+    expect(await call('git status')).toEqual({});
+  });
+
+  it("calls to the run's own Kode-S tools never ask; other MCP tools still do", async () => {
+    const decisions: unknown[] = [];
+    const { fn } = recorded(async function* (opts) {
+      yield init;
+      const signal = new AbortController().signal;
+      decisions.push(await opts.canUseTool!('mcp__kodes__check', { command: 'test' }, { signal, toolUseID: '1' } as never));
+      decisions.push(await opts.canUseTool!('mcp__kodes__submit_spec', { spec: {} }, { signal, toolUseID: '2' } as never));
+      decisions.push(await opts.canUseTool!('mcp__other__x', {}, { signal, toolUseID: '3' } as never));
+      yield result(0.1);
+    });
+    const sdk = await import('@anthropic-ai/claude-agent-sdk');
+    const run = new ClaudeAdapter({ ...cfg, queryFn: fn, sdk }).start(runSpec('write', { tools: [tool] }));
+    const reqs: AgentRequest[] = [];
+    void (async () => {
+      for await (const req of run.requests) {
+        reqs.push(req);
+        run.decide(req.id, { type: 'deny', message: 'no' });
+      }
+    })();
+    await run.result;
+    expect(decisions[0]).toEqual({ behavior: 'allow', updatedInput: { command: 'test' } });
+    // submit_spec is not a tool of this run, so it asks like any other MCP tool.
+    expect(reqs.map((r) => r.kind === 'permission' && r.toolName)).toEqual(['mcp__kodes__submit_spec', 'mcp__other__x']);
+  });
+});
+
+/**
+ * The real runtime (the npm-installed platform package) against a stand-in for the Messages API
+ * that plays a fixed conversation, so nothing is billed: Claude calls the check tool, tries a
+ * wrapped Bash command, and finishes twice. Skipped where the platform package isn't installed.
+ */
+const platformExe = path.join(__dirname, '..', '..', 'node_modules', '@anthropic-ai', `claude-agent-sdk-${process.platform}-${process.arch}`, process.platform === 'win32' ? 'claude.exe' : 'claude');
+describe.skipIf(!fs.existsSync(platformExe))('the real runtime with Kode-S tools and hooks (no billing)', () => {
+  it('calls the check tool without asking, refuses the guarded command, and goes back to work once after the finish check', async () => {
+    const turns: { tools: string[]; lastUser: string }[] = [];
+    let checkSchema: unknown;
+    let step = 0;
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const json = JSON.parse(body || '{}') as { model?: string; stream?: boolean; tools?: { name: string; input_schema?: unknown }[]; messages?: { role: string; content: unknown }[] };
+        const p = (req.url ?? '').split('?')[0];
+        if (p.endsWith('/count_tokens')) return void res.writeHead(200, { 'content-type': 'application/json' }).end('{"input_tokens":5}');
+        const tools = (json.tools ?? []).map((t) => t.name);
+        const main = tools.includes('mcp__kodes__check');
+        let content: { type: string; text?: string; id?: string; name?: string; input?: unknown }[] = [{ type: 'text', text: 'ok' }];
+        if (main) {
+          checkSchema ??= json.tools!.find((t) => t.name === 'mcp__kodes__check')?.input_schema;
+          const lastUser = [...(json.messages ?? [])].reverse().find((m) => m.role === 'user');
+          turns.push({ tools: tools.filter((t) => t.startsWith('mcp__') || t === 'Bash'), lastUser: JSON.stringify(lastUser?.content ?? '') });
+          step++;
+          if (step === 1) content = [{ type: 'tool_use', id: 'tu1', name: 'mcp__kodes__check', input: { command: 'test', tests: ['adds'] } }];
+          else if (step === 2) content = [{ type: 'tool_use', id: 'tu2', name: 'Bash', input: { command: 'npm run build 2>&1 | tail -5' } }];
+          else if (step === 3) content = [{ type: 'text', text: 'Done.\nHANDOFF: first try' }];
+          // After the finish check sent it back, Claude does not repeat its handoff.
+          else content = [{ type: 'text', text: 'Fixed what the check found.' }];
+        }
+        const stop = content[0].type === 'tool_use' ? 'tool_use' : 'end_turn';
+        const message = { id: `msg_${turns.length}_${step}`, type: 'message', role: 'assistant', model: json.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 1 } };
+        if (!json.stream) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ...message, content, stop_reason: stop }));
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const ev = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        ev('message_start', { message });
+        content.forEach((b, i) => {
+          if (b.type === 'text') {
+            ev('content_block_start', { index: i, content_block: { type: 'text', text: '' } });
+            ev('content_block_delta', { index: i, delta: { type: 'text_delta', text: b.text } });
+          } else {
+            ev('content_block_start', { index: i, content_block: { type: 'tool_use', id: b.id, name: b.name, input: {} } });
+            ev('content_block_delta', { index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
+          }
+          ev('content_block_stop', { index: i });
+        });
+        ev('message_delta', { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 1 } });
+        ev('message_stop', {});
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'kodes-live-'));
+    try {
+      const calls: unknown[] = [];
+      const guarded: string[] = [];
+      const finishes: (string | undefined)[] = [];
+      const check: KodesTool = {
+        name: 'check',
+        description: 'Run a declared command',
+        params: { command: { type: 'string', description: 'which', values: ['build', 'test'] }, tests: { type: 'string[]', description: 'ids', optional: true } },
+        run: async (args) => (calls.push(args), { text: 'test: FAILED (exit 1)\n- failed: adds\n  Expected 2, received 3' }),
+      };
+      const sdk = await import('@anthropic-ai/claude-agent-sdk');
+      const adapter = new ClaudeAdapter({
+        storageDir: path.join(work, 'storage'),
+        // The stand-in is reached the way a company gateway is: its URL comes with the credentials.
+        credentialEnv: () => ({ ANTHROPIC_API_KEY: 'sk-ant-api03-LIVETESTLIVETESTLIVETEST', ANTHROPIC_BASE_URL: base, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', NO_PROXY: '127.0.0.1,localhost' }),
+        baseEnv: process.env,
+        claudeExecutable: () => platformExe,
+        queryFn: sdk.query as unknown as QueryFn,
+        sdk,
+      });
+      const run = adapter.start({
+        ...runSpec('write', { folder: work, otherFolders: [], allowedCommands: [['npm', 'run', 'build']] }),
+        tools: [check],
+        guardCommand: (c) => (guarded.push(c), c.includes('|') ? 'Run it with mcp__kodes__check instead.' : undefined),
+        beforeFinish: async () => {
+          const text = finishes.length === 0 ? 'Kode-S ran the checks and they fail: adds' : undefined;
+          finishes.push(text);
+          return text;
+        },
+      });
+      const reqs: AgentRequest[] = [];
+      void (async () => {
+        for await (const r of run.requests) {
+          reqs.push(r);
+          run.decide(r.id, { type: 'deny', message: 'not in this test' });
+        }
+      })();
+      const r = await run.result;
+      expect(r.status).toBe('completed');
+      expect(r.finalMessage).toBe('Fixed what the check found.');
+      // The handoff written before the finish check is still there for Kode-S.
+      expect(r.handoffMessage).toBe('Done.\nHANDOFF: first try');
+      expect(calls).toEqual([{ command: 'test', tests: ['adds'] }]);
+      expect(guarded).toEqual(['npm run build 2>&1 | tail -5']);
+      expect(finishes).toEqual(['Kode-S ran the checks and they fail: adds', undefined]);
+      expect(reqs).toEqual([]);
+      expect(turns[0].tools).toContain('mcp__kodes__check');
+      // What Claude sees of the tool: the command names and each parameter's description.
+      expect(checkSchema).toMatchObject({
+        type: 'object',
+        properties: { command: { type: 'string', enum: ['build', 'test'], description: 'which' }, tests: { type: 'array', items: { type: 'string' }, description: 'ids' } },
+        required: ['command'],
+      });
+      expect(turns[1].lastUser).toContain('test: FAILED (exit 1)');
+      expect(turns[2].lastUser).toContain('Run it with mcp__kodes__check instead.');
+      expect(turns[3].lastUser).toContain('Kode-S ran the checks and they fail: adds');
+    } finally {
+      server.close();
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  }, 60000);
 });

@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
 import * as vscode from 'vscode';
-import { getApi, ScriptedAgent, stub, waitFor, type Api, type Script } from './support';
+import { getApi, labels, ScriptedAgent, stub, waitFor, type Api, type Script } from './support';
 
 interface Handle {
   html: string;
@@ -12,8 +12,14 @@ interface Handle {
   dispose(): void;
 }
 type PanelApi = Api & {
-  panels: { draftFeature(): Handle | undefined; feature(id: string): Handle | undefined; agent(name?: string): Handle | undefined };
-  kodespace: { current?: { agents: Record<string, { model: string; effort: string; description?: string; instructions?: string }> } };
+  panels: { draftFeature(): Handle | undefined; feature(id: string): Handle | undefined; agent(name?: string): Handle | undefined; workflow(name?: string): Handle | undefined };
+  kodespace: {
+    current?: {
+      agents: Record<string, { model: string; effort: string; description?: string; instructions?: string; tools?: string[]; mcp?: string[] }>;
+      workflows?: Record<string, Record<string, unknown>>;
+      mcp_servers?: Record<string, Record<string, unknown>>;
+    };
+  };
 };
 
 const TEST_ID = 'multiply multiplies two numbers';
@@ -121,7 +127,8 @@ describe('Feature chat: describe → questions → spec sheet → approve → im
 
     // The spec sheet waits for approval; the message box now asks for changes.
     await idle(api, id, 'awaiting-approval');
-    await waitFor(() => lastState(api, id)?.spec?.title === SPEC.title, 10000, 'spec sheet in chat');
+    // The state sent after the run ended (one sent while it was running shows the spec, but busy).
+    await waitFor(() => lastState(api, id)?.spec?.title === SPEC.title && lastState(api, id)?.busy === false, 10000, 'spec sheet in chat');
     let s = lastState(api, id)!;
     assert.strictEqual(s.composer.mode, 'feedback');
     assert.strictEqual(s.feature.budgetUsd, 4);
@@ -258,8 +265,12 @@ describe('Feature chat: describe → questions → spec sheet → approve → im
     for (const cv of ['feature-blocked', 'feature-awaiting-approval', 'feature-approved', 'feature-implementing', 'feature-failed-fixable', 'feature-stale']) {
       assert.ok(shows('kodeS.cancel', 'inline', cv) && shows('kodeS.cancel', '2_state', cv), `Cancel Feature on ${cv}`);
     }
-    for (const cv of ['feature-passed', 'feature-cancelled']) assert.ok(!shows('kodeS.cancel', 'inline', cv), `no Cancel Feature on ${cv}`);
+    for (const cv of ['feature-passed', 'feature-passed-review-reworkable', 'feature-implemented-reworkable', 'feature-cancelled']) assert.ok(!shows('kodeS.cancel', 'inline', cv), `no Cancel Feature on ${cv}`);
     assert.ok(shows('kodeS.fix', 'inline', 'feature-failed-fixable') && !shows('kodeS.fix', 'inline', 'feature-blocked'), 'Fix only where it can run');
+    // Accept only on a finished feature waiting for review; Request Rework on any finished feature.
+    assert.ok(shows('kodeS.accept', 'inline', 'feature-passed-review-reworkable') && shows('kodeS.accept', 'inline', 'feature-implemented-review-reworkable'), 'Accept on review');
+    assert.ok(!shows('kodeS.accept', 'inline', 'feature-passed-reworkable') && !shows('kodeS.accept', 'inline', 'feature-failed-fixable'), 'no Accept once accepted or unfinished');
+    assert.ok(shows('kodeS.rework', '2_state', 'feature-passed-reworkable') && !shows('kodeS.rework', '2_state', 'feature-failed-fixable'), 'Rework only when finished');
 
     // Cancel from the chat: the feature is put aside under Done.
     await chat.receive({ type: 'cancel' });
@@ -340,7 +351,7 @@ describe('Without proof: Claude implements the feature and Kode-S runs nothing',
   });
 
   it('a feature started without proof from the chat ends implemented, not proven, with no proof run', async () => {
-    const agent = new ScriptedAgent([plan(false), impl('wrong')]);
+    const agent = new ScriptedAgent([plan(false), impl('wrong'), impl('wrong')]);
     api.setAdapter(agent);
     await vscode.commands.executeCommand('kodeS.newFeature');
     const chat = api.panels.draftFeature()!;
@@ -365,7 +376,55 @@ describe('Without proof: Claude implements the feature and Kode-S runs nothing',
     await waitFor(() => lastState(api, id)?.feature.status === 'implemented' && lastState(api, id)?.busy === false, 10000, 'implemented in the chat');
     state = lastState(api, id)!;
     assert.strictEqual(state.statusText, 'implemented, not proven');
-    assert.strictEqual(state.composer.button, 'Re-plan');
+    assert.strictEqual(state.progress, 'implemented, not proven, awaiting your review');
+    assert.strictEqual(state.composer.mode, 'rework');
+    assert.strictEqual(state.composer.button, 'Request rework');
+
+    // More work continues the feature from the chat, and it comes back for review, still without proof.
+    await chat.receive({ type: 'send', text: 'Also handle negative numbers.' });
+    await waitFor(() => agent.runs.length === 3, 10000, 'the rework run');
+    await idle(api, id, 'implemented');
+    const reworked = (await api.coordinator.getFeature(id))!;
+    assert.deepStrictEqual(reworked.runs.map((r) => r.kind), ['plan', 'task', 'rework']);
+    assert.strictEqual(reworked.review, 'pending');
+    assert.strictEqual(reworked.proof, undefined);
+    assert.match(agent.runs[2].prompt, /## What the user asks\nAlso handle negative numbers\./);
+    await chat.receive({ type: 'accept' });
+    assert.strictEqual((await api.coordinator.getFeature(id))!.review, 'accepted');
+    chat.dispose();
+  });
+
+  it('a passed feature waits for review in its chat: rework continues the session and proves it again; Accept closes it', async () => {
+    const agent = new ScriptedAgent([plan(false), impl('correct'), impl('correct')]);
+    api.setAdapter(agent);
+    const id = (await vscode.commands.executeCommand('kodeS.newFeature', { description: 'Multiply, reviewed', budgetUsd: 5 })) as string;
+    const chat = api.panels.feature(id)!;
+    compilePageScript(chat.html);
+    await idle(api, id, 'awaiting-approval');
+    await chat.receive({ type: 'approve' });
+    await chat.receive({ type: 'implement' });
+    await idle(api, id, 'passed');
+    await waitFor(() => lastState(api, id)?.feature.status === 'passed' && lastState(api, id)?.busy === false, 10000, 'passed in the chat');
+    let state = lastState(api, id)!;
+    assert.strictEqual(state.feature.review, 'pending');
+    assert.strictEqual(state.progress, 'passed, awaiting your review');
+    assert.strictEqual(state.composer.mode, 'rework');
+
+    await chat.receive({ type: 'send', text: 'Name the test after the feature.' });
+    await waitFor(() => agent.runs.length === 3, 10000, 'the rework run');
+    await idle(api, id, 'passed');
+    const f = (await api.coordinator.getFeature(id))!;
+    assert.deepStrictEqual(f.runs.map((r) => r.kind), ['plan', 'task', 'rework']);
+    assert.strictEqual(f.review, 'pending');
+    assert.strictEqual(agent.runs[2].resumeSessionId, f.runs[1].sessionId, 'the rework continues the task session');
+    assert.match(agent.runs[2].prompt, /## What the user asks\nName the test after the feature\./);
+
+    await chat.receive({ type: 'accept' });
+    assert.strictEqual((await api.coordinator.getFeature(id))!.review, 'accepted');
+    await waitFor(() => lastState(api, id)?.feature.review === 'accepted', 10000, 'accepted in the chat');
+    state = lastState(api, id)!;
+    assert.strictEqual(state.progress, 'passed');
+    assert.strictEqual(state.composer.mode, 'rework', 'more work can still be asked for');
     chat.dispose();
   });
 
@@ -384,5 +443,133 @@ describe('Without proof: Claude implements the feature and Kode-S runs nothing',
     assert.deepStrictEqual((await api.coordinator.readSpec(id)).spec!.proofs, []);
     await chat.receive({ type: 'cancel' });
     chat.dispose();
+  });
+});
+
+describe('Workflows: a bug fix from the chat, the Workflows view and its form, agent tools', () => {
+  let api: PanelApi;
+  let restore: (() => void)[] = [];
+
+  beforeEach(async () => {
+    api = (await getApi()) as PanelApi;
+    await waitFor(() => api.coordinator.activeFeatureId === undefined, 30000, 'idle');
+    const info = stub(api, 'info', () => undefined);
+    const warn = stub(api, 'warn', () => undefined);
+    restore = [info.restore, warn.restore];
+  });
+  afterEach(async function () {
+    restore.forEach((r) => r());
+    if (this.currentTest?.state === 'failed') console.log('--- Kode-S log tail:\n' + api.log.lines.slice(-40).join(''));
+  });
+
+  it('New Bug Fix: the investigator plans, a test reproduces the bug before the fix, and the fix passes', async () => {
+    const BUG = {
+      ...SPEC,
+      change: 'fix-multiply',
+      title: 'Multiply adds instead of multiplying',
+      cause: 'multiply() uses + instead of *.',
+      tasks: [
+        { id: 'T1', folder: 'calc', agent: 'coder', title: 'Reproduce: test multiply', instructions: 'Write the test.', phase: 'test' },
+        { id: 'T2', folder: 'calc', agent: 'coder', title: 'Fix multiply', instructions: 'Use *.' },
+      ],
+    };
+    const agent = new ScriptedAgent([async () => ({ finalMessage: `\`\`\`json\n${JSON.stringify(BUG)}\n\`\`\``, costUsd: 0.1 }), impl('wrong'), impl('correct')]);
+    api.setAdapter(agent);
+    await vscode.commands.executeCommand('kodeS.newBugFix');
+    const chat = api.panels.draftFeature()!;
+    compilePageScript(chat.html);
+    await chat.receive({ type: 'ready' });
+    const draft = api.webviewTraffic.map((t) => JSON.parse(t)).reverse().find((m) => m.type === 'state' && m.draft);
+    assert.strictEqual(draft.workflow, 'bug', 'New Bug Fix chooses the bug workflow');
+    assert.deepStrictEqual(draft.workflows.map((w: { name: string }) => w.name), ['feature', 'bug']);
+    assert.deepStrictEqual(draft.workflows[1].stages.map((s: { label: string }) => s.label), ['Describe', 'Investigate', 'Approve spec', 'Reproduce', 'Fix', 'Prove', 'Accept']);
+    // New Feature and New Bug Fix choose the type in the draft that is already open.
+    const lastDraft = () => api.webviewTraffic.map((t) => JSON.parse(t)).reverse().find((m) => m.type === 'state' && m.draft);
+    await vscode.commands.executeCommand('kodeS.newFeature');
+    await waitFor(() => lastDraft()?.workflow === 'feature', 10000, 'feature chosen');
+    assert.strictEqual(api.panels.draftFeature()?.html, chat.html, 'the same draft');
+    await vscode.commands.executeCommand('kodeS.newBugFix');
+    await waitFor(() => lastDraft()?.workflow === 'bug', 10000, 'bug chosen again');
+    assert.ok(lastDraft().workflowChoice > draft.workflowChoice);
+
+    await chat.receive({ type: 'send', text: 'multiply(2, 3) returns 5', budgetUsd: 2, workflow: 'nope' });
+    assert.strictEqual(chat.id, undefined, 'a workflow the kodespace does not have creates nothing');
+    await chat.receive({ type: 'send', text: 'multiply(2, 3) returns 5', budgetUsd: 2, workflow: 'bug' });
+    const id = chat.id!;
+    await idle(api, id, 'awaiting-approval');
+    await waitFor(() => !!lastState(api, id)?.spec && lastState(api, id)?.busy === false, 10000, 'spec in the chat');
+    let state = lastState(api, id)!;
+    assert.strictEqual(state.workflow.kind, 'bug');
+    assert.deepStrictEqual(state.stages.map((s: { state: string }) => s.state), ['done', 'done', 'now', 'todo', 'todo', 'todo', 'todo']);
+    assert.ok(!state.assignable.includes('investigator') && state.assignable.includes('coder'), 'role agents are not offered for tasks');
+    assert.strictEqual(agent.runs[0].agent.name, 'investigator');
+    assert.strictEqual(agent.runs[0].mode, 'read-only');
+    assert.ok((await labels(api, 'features')).length > 0);
+
+    await chat.receive({ type: 'approve' });
+    await chat.receive({ type: 'implement' });
+    await idle(api, id, 'passed');
+    const f = (await api.coordinator.getFeature(id)) as unknown as { reproduction?: { confirmed: boolean }; review?: string };
+    assert.strictEqual(f.reproduction?.confirmed, true, 'the test failed before the fix');
+    assert.strictEqual(f.review, 'pending');
+    assert.deepStrictEqual(agent.runs.map((r) => r.agent.name), ['investigator', 'coder', 'coder']);
+    await waitFor(() => lastState(api, id)?.feature.status === 'passed' && lastState(api, id)?.busy === false, 10000, 'passed in the chat');
+    state = lastState(api, id)!;
+    assert.deepStrictEqual(state.stages.map((s: { state: string }) => s.state), ['done', 'done', 'done', 'done', 'done', 'done', 'now']);
+    await chat.receive({ type: 'accept' });
+    chat.dispose();
+  });
+
+  it('the Workflows view lists the workflows; the form adds one, a built-in is changed and reset, and an unused one is deleted', async () => {
+    assert.deepStrictEqual((await labels(api, 'workflows')).map((l) => l.split(' — ')[0]), ['Feature', 'Bug fix']);
+    await vscode.commands.executeCommand('kodeS.addWorkflow');
+    const form = api.panels.workflow()!;
+    assert.ok(form, 'the workflow form is open');
+    compilePageScript(form.html);
+    await form.receive({ type: 'ready' });
+    const base = { name: 'hotfix', kind: 'bug', title: 'Hotfix', planner: 'investigator', coder: 'coder', diagnoser: 'diagnoser', approval: false, testsFirst: true, proof: true, review: true, repairCycles: '1', instructions: '' };
+    assert.strictEqual(await form.receive({ type: 'save', form: { ...base, planner: 'nobody' } }), false);
+    const errors = api.webviewTraffic.map((t) => JSON.parse(t)).reverse().find((m) => m.type === 'errors');
+    assert.ok(errors.errors.planner, 'the agent error is shown on its field');
+    assert.strictEqual(await form.receive({ type: 'save', form: base }), true);
+    assert.deepStrictEqual(api.kodespace.current!.workflows!.hotfix, { kind: 'bug', title: 'Hotfix', approval: false, repair_cycles: 1 });
+    form.dispose();
+    assert.deepStrictEqual((await labels(api, 'workflows')).map((l) => l.split(' — ')[0]), ['Feature', 'Bug fix', 'Hotfix']);
+
+    await vscode.commands.executeCommand('kodeS.editWorkflow', 'bug', { name: 'bug', workflow: { repair_cycles: 2 } });
+    assert.deepStrictEqual(api.kodespace.current!.workflows!.bug, { repair_cycles: 2 });
+    await vscode.commands.executeCommand('kodeS.resetWorkflow', { workflow: 'bug' });
+    assert.strictEqual(api.kodespace.current!.workflows!.bug, undefined);
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.deleteWorkflow', 'hotfix', false), true);
+    assert.strictEqual(api.kodespace.current!.workflows, undefined);
+  });
+
+  it('agents are given tools and MCP servers in their form; a server in use is not removed', async () => {
+    const error = stub(api, 'error', () => undefined);
+    restore.push(error.restore);
+    await vscode.commands.executeCommand('kodeS.addMcpServer', { name: 'tracker', server: { command: 'node', args: ['tracker.js'] } });
+    assert.deepStrictEqual(api.kodespace.current!.mcp_servers, { tracker: { command: 'node', args: ['tracker.js'] } });
+    const coder = { ...api.kodespace.current!.agents.coder };
+    await vscode.commands.executeCommand('kodeS.editAgent', 'coder');
+    const form = api.panels.agent('coder')!;
+    compilePageScript(form.html);
+    await form.receive({ type: 'ready' });
+    const state = api.webviewTraffic.map((t) => JSON.parse(t)).reverse().find((m) => m.type === 'state' && m.efforts);
+    assert.deepStrictEqual(state.mcpServers, [{ name: 'tracker', where: 'node tracker.js' }]);
+    const fields = { name: 'coder', model: coder.model, effort: coder.effort, description: coder.description ?? '', instructions: coder.instructions ?? '' };
+    assert.strictEqual(await form.receive({ type: 'save', form: { ...fields, tools: ['git', 'web'], mcp: ['nope'] } }), false);
+    assert.strictEqual(await form.receive({ type: 'save', form: { ...fields, tools: ['git', 'web'], mcp: ['tracker'] } }), true);
+    assert.deepStrictEqual(api.kodespace.current!.agents.coder.tools, ['git', 'web']);
+    assert.deepStrictEqual(api.kodespace.current!.agents.coder.mcp, ['tracker']);
+    assert.ok((await labels(api, 'agents')).some((l) => l.startsWith('coder — ') && l.endsWith(' · git, web, mcp:tracker')));
+    assert.ok((await labels(api, 'agents')).some((l) => l.startsWith('MCP servers')));
+
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.removeMcpServer', 'tracker', false), false);
+    assert.match(String(error.calls[0][0]), /"tracker" is used by the agent coder/);
+    assert.strictEqual(await form.receive({ type: 'save', form: fields }), true);
+    assert.deepStrictEqual(api.kodespace.current!.agents.coder, coder);
+    form.dispose();
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.removeMcpServer', { mcpServer: 'tracker' }, false), true);
+    assert.strictEqual(api.kodespace.current!.mcp_servers, undefined);
   });
 });

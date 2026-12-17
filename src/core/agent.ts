@@ -1,4 +1,4 @@
-import type { Effort, RunUsage } from './types';
+import type { Effort, McpServerConfig, RunUsage } from './types';
 
 /** What a chat may do beyond reading. Both are off by default. */
 export interface ChatAccess {
@@ -35,6 +35,44 @@ export interface AgentRunSpec {
   resumeSessionId?: string;
   /** Appended to the system prompt: Kode-S's role and rules for this run. */
   role?: string;
+  /** Kode-S's own tools for this run (served as the in-process MCP server "kodes"). Calls never ask the user. */
+  tools?: KodesTool[];
+  /**
+   * Called when Claude is about to finish (a Stop hook). Returns text that sends Claude back to
+   * work in the same session (for example the checks that fail), or undefined to let it finish.
+   */
+  beforeFinish?: (signal: AbortSignal) => Promise<string | undefined>;
+  /** The longest `beforeFinish` may take, in seconds. */
+  beforeFinishTimeoutSeconds?: number;
+  /**
+   * Called before a Bash command runs (and before the user is asked about it). Returns why it is
+   * refused and what to do instead, or undefined to let it go on as usual.
+   */
+  guardCommand?: (command: string) => string | undefined;
+  /** The agent was given web access: WebSearch and WebFetch run without asking. */
+  web?: boolean;
+  /** MCP servers the agent was given (environment references resolved). Their tools run without asking. */
+  mcpServers?: Record<string, McpServerConfig>;
+}
+
+/** The MCP server name Kode-S's tools are served under: Claude sees them as `mcp__kodes__<name>`. */
+export const KODES_SERVER = 'kodes';
+export const kodesToolName = (name: string): string => `mcp__${KODES_SERVER}__${name}`;
+
+/** One parameter of a Kode-S tool: a string (optionally one of `values`), a list of strings, or a JSON object. */
+export interface KodesToolParam {
+  type: 'string' | 'string[]' | 'object';
+  description: string;
+  optional?: boolean;
+  values?: string[];
+}
+
+/** A tool Kode-S itself serves to Claude during a run. */
+export interface KodesTool {
+  name: string;
+  description: string;
+  params: Record<string, KodesToolParam>;
+  run(args: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string; isError?: boolean }>;
 }
 
 export type AgentEvent =
@@ -73,6 +111,11 @@ export type Decision =
 export interface AgentRunResult {
   status: 'completed' | 'failed' | 'cancelled' | 'budget';
   finalMessage: string;
+  /**
+   * The run's last message that has a HANDOFF: line, when that is not the final message: Kode-S's
+   * finish check sent Claude back to work after it wrote its handoff.
+   */
+  handoffMessage?: string;
   costUsd: number;
   error?: string;
   usage?: RunUsage;

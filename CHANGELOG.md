@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.11
+
+- **Bug fixes have their own flow.** **New Bug Fix** (the bug icon in the Features view, or **Bug fix** as the type in a new feature chat) starts the *Bug fix* workflow:
+  - A new `investigator` agent finds the root cause read-only. It can run the folders' declared commands to see the failure and read git history to see when it started. Its spec names the **cause**, the correct behaviour, the tests that reproduce the bug and the smallest fix. A bug spec without a cause is sent back.
+  - **Reproduce first.** The tasks that write the tests (`"phase": "test"`) run first and write only the tests; their finish check wants those tests to fail. Then Kode-S runs them itself, and every one must exist and **fail** before the fix starts. A test that passes already stops the feature: fix the tests and Continue, re-plan, or **Continue without reproducing**.
+  - The fix is told the cause and how each test failed. The proof then shows the same tests pass. The Result tab shows the reproduction before the proof.
+  - Existing kodespaces get the `investigator` when they are opened, with the planner's model and effort.
+- **Workflows you configure, per kodespace.** A new **Workflows** view lists the built-in *Feature* and *Bug fix* and your own. A workflow sets the agents that plan, implement and diagnose, and turns stages on or off: spec approval (off: a valid spec is approved and implemented at once, unless it adds setup commands), tests first, proof, your review (off: accepted when it passes), its own number of automatic repairs, and planning rules. Built-in workflows can be changed and reset; your own can be renamed and deleted when no unfinished work follows them. The feature chat lets you choose the workflow, and its header shows the workflow's stages. Features made before keep working as *Feature*.
+- **Tools for agents.** An agent's form has a **Tools** section. What an agent is given runs without asking:
+  - `commands`: run the kodespace folders' declared commands during planning, investigation and diagnosis (`run_command`), with a short result.
+  - `git`: read git history (`log`, `show`, `blame`, `diff`, `grep`, …) in any kodespace folder; options that write or run programs are refused.
+  - `web`: WebSearch and WebFetch.
+  - **MCP servers**: **Add MCP Server** (Agents view) adds a server to the kodespace, from a folder's `.mcp.json` or pasted as JSON, with secrets as `${env:NAME}`. Agents are given servers by name; a variable that is not set blocks the run with its name. A server an agent uses can't be removed, and an approval binds the servers of its agents.
+- An agent a workflow uses can't be deleted or renamed until the workflow uses another agent.
+- **Work is handed on between agents.** Every task, fix and rework ends with a HANDOFF note, and later runs now get all of them, not just some:
+  - **The diagnoser** gets what each task, fix and rework did, and the rework you asked for, so a repair keeps a change you requested instead of "fixing" it back. Before, it started from the failures alone.
+  - **A fix in a new session** gets the record of its folder. Tasks added by a re-plan get the notes of fixes and reworks too, not only of earlier tasks.
+  - **Your answers to Claude's questions** are kept on the feature. Tasks, fixes and reworks in new sessions, and re-plans, get them. Before, only the run that asked knew them, unless the planner copied them into the spec. The planner is now also told to write every decision into the spec.
+  - **A HANDOFF is no longer lost after the finish check.** When the check sent Claude back after it had written its HANDOFF, only the short reply after the fix was kept. Kode-S now keeps the earlier HANDOFF and adds what came after, and Claude is asked to write a complete one again.
+  - A task retried in a new session after an interruption is told the interrupted attempt's last message.
+- **A feature is done when you accept it.** When the proof passes, or a feature without proof is implemented, it no longer closes on its own. It waits for your review under **Needs you**, with an **Accept** step in the chat:
+  - **Accept** closes it (also in the Features view and as **Kode-S: Accept Feature**).
+  - **Request rework**: write what should change in the chat's message box (or run **Kode-S: Request Rework**). Claude continues the session that built each of the feature's folders, so it already knows the code, with the same `check` tool and finish check as a task. Kode-S then proves the whole feature again, with automatic repair cycles of its own, and the feature comes back for your review. Without proof, it comes back implemented. A folder the rework left alone is not checked again.
+  - A feature you accepted stays accepted when it is only proven again after its source went stale.
+  - Rework you asked for is listed on the Result tab.
+- **Re-plan continues the feature.** A re-plan, now offered on finished features too, tells the planner which tasks are already implemented. A spec that changes one of them is sent back: before, the changed task was skipped because its ID was done. Only the new tasks run.
+- **Fewer failed stages, fewer tokens.** Code → build → prove now catches most failures inside the session that wrote the code:
+  - **`check` tool.** Tasks and fixes run the folder's declared commands through Kode-S's own tool (`mcp__kodes__check`): no permission prompt, the same command and report Kode-S's proof uses, and only the failing tests with their messages and the error lines of the output come back, not the whole log.
+  - **Finish check.** Before a task or fix may finish, Kode-S runs the folder's verify commands and the tests the spec requires there. If they fail, Claude gets the failures and keeps working in the same session, at most twice (`kodeS.finishChecks`; 0 turns it off). A task followed by another task in the same folder only builds, because some of the required tests are the later task's. Before, failures surfaced only in the final proof, which then cost a diagnosis, a fix and a new proof of every folder.
+  - **Spec checked as it is submitted.** The planner submits the spec with a `submit_spec` tool and Kode-S answers at once with anything it can't approve (an unknown command, a criterion without proof, a missing file). Corrections happen in the same turn instead of in correction runs, and the spec is no longer written out twice.
+  - **No waiting on shell detours.** File edits through the shell (`sed -i`, `cat > file`, `tee`) and declared commands wrapped in pipes and chains (`npm run build 2>&1 | tail`) used to wait for your approval each time. Kode-S now refuses them at once and tells Claude what to use instead: the Edit and Write tools, or the `check` tool. Other commands still ask you as before.
+  - Planners no longer tell tasks not to run their tests.
+
 ## 0.2.10
 
 - **A richer chat.** Ask Kode-S and the feature chat now look and feel like a modern AI chat:

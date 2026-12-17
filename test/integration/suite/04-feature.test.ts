@@ -14,6 +14,15 @@ const SPEC = {
   proofs: [{ criterion: 'C1', folder: 'calc', command: 'test', kind: 'integration', tests: [TEST_ID] }],
 };
 
+/** The Features view group that lists the feature. */
+async function groupOf(api: Api, featureId: string): Promise<string | undefined> {
+  for (const g of await api.trees.features.getChildren()) {
+    const kids = await api.trees.features.getChildren(g);
+    if (kids.some((k) => (k as { featureId?: string }).featureId === featureId)) return String(g.label);
+  }
+  return undefined;
+}
+
 const plan: Script = async (ctl) => {
   const d = await ctl.ask({ kind: 'question', questions: [{ question: 'Integers only?', options: [{ label: 'Yes' }, { label: 'No' }] }] });
   return { finalMessage: `Answer was ${JSON.stringify(d.answers)}\n\`\`\`json\n${JSON.stringify(SPEC)}\n\`\`\``, costUsd: 0.12 };
@@ -100,6 +109,12 @@ describe('M5–M7: a feature from description to passed, through the UI', () => 
     assert.strictEqual(decided.length, 1);
     assert.strictEqual(api.coordinator.pendingRequests().length, 0);
     assert.ok((await labels(api, 'requests')).some((l) => l.includes('Bash') && l.includes('Allowed once')));
+    // It waits for your review under Needs you until you accept it; then it is done.
+    assert.strictEqual(f.review, 'pending');
+    assert.strictEqual(await groupOf(api, id), 'Needs you');
+    await vscode.commands.executeCommand('kodeS.accept', id);
+    assert.strictEqual((await api.coordinator.getFeature(id))!.review, 'accepted');
+    assert.strictEqual(await groupOf(api, id), 'Done');
     assert.ok((await labels(api, 'features')).some((l) => l.startsWith('Done')));
   });
 

@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import type { Decision } from '../core/agent';
 import type { ActivityEntry, Coordinator } from '../core/coordinator';
 import type { Feature, Kodespace } from '../core/types';
-import { ACTIVE_STATUSES } from '../core/types';
+import { ACTIVE_STATUSES, FIXED_ROLE_AGENTS } from '../core/types';
+import { DEFAULT_WORKFLOW, featureStages, featureWorkflow, hasWorkflow, resolveWorkflow, workflowNames, workflowStages } from '../core/workflows';
 import { handleCommon, PANEL_CSS, requestView, TRANSCRIPT_JS, validCommon, validDecision, type CommonMsg } from './chatView';
 import { STATUS_TEXT, progressText } from './trees';
 import { csp, nonce } from './ui';
@@ -27,7 +28,9 @@ type InMsg =
   | { type: 'fix' }
   | { type: 'withoutProof' }
   | { type: 'addProof' }
-  | { type: 'send'; text: string; budgetUsd?: number; withoutProof?: boolean }
+  | { type: 'accept' }
+  | { type: 'withoutReproduction' }
+  | { type: 'send'; text: string; budgetUsd?: number; withoutProof?: boolean; workflow?: string }
   | { type: 'decide'; requestId: string; decision: Decision }
   | { type: 'previewDiff'; requestId: string }
   | { type: 'setAgent'; taskId: string; agent: string }
@@ -52,13 +55,16 @@ function validate(m: unknown): InMsg | undefined {
     case 'fix':
     case 'withoutProof':
     case 'addProof':
+    case 'accept':
+    case 'withoutReproduction':
       return { type: o.type };
     case 'send': {
       if (!str(o.text, 20000)) return undefined;
       const budget = o.budgetUsd === undefined || o.budgetUsd === null || o.budgetUsd === '' ? undefined : Number(o.budgetUsd);
       if (budget !== undefined && !(budget > 0 && budget < 100000)) return undefined;
       if (o.withoutProof !== undefined && typeof o.withoutProof !== 'boolean') return undefined;
-      return { type: 'send', text: o.text, budgetUsd: budget, ...(o.withoutProof ? { withoutProof: true } : {}) };
+      if (o.workflow !== undefined && !str(o.workflow, 32)) return undefined;
+      return { type: 'send', text: o.text, budgetUsd: budget, ...(typeof o.withoutProof === 'boolean' ? { withoutProof: o.withoutProof } : {}), ...(o.workflow ? { workflow: o.workflow } : {}) };
     }
     case 'decide': {
       const decision = validDecision(o.decision);
@@ -79,8 +85,10 @@ function validate(m: unknown): InMsg | undefined {
 }
 
 export interface FeatureActions {
-  /** Creates a feature from the chat's first message and starts planning. Returns its id. */
-  create(description: string, budgetUsd?: number, opts?: { withoutProof?: boolean }): Promise<string | undefined>;
+  /** Creates a feature (following a workflow, default `feature`) from the chat's first message and starts planning. Returns its id. */
+  create(description: string, budgetUsd?: number, opts?: { withoutProof?: boolean; workflow?: string }): Promise<string | undefined>;
+  /** Goes on although the required tests did not all fail before the change (a bug that was not reproduced). */
+  continueWithoutReproduction(id: string): Promise<void>;
   /** Implement without proof from now on (no commands needed; nothing is verified). */
   withoutProof(id: string): Promise<void>;
   /** Turn proof back on for a feature implemented without it, and re-plan. */
@@ -92,6 +100,10 @@ export interface FeatureActions {
   replan(id: string, feedback?: string): Promise<void>;
   /** One targeted fix of the last proof's failures, guided by the optional note. */
   fix(id: string, note?: string): Promise<void>;
+  /** The user accepts the finished feature: it is done. */
+  accept(id: string): Promise<void>;
+  /** More work on the finished feature: Claude continues where it stopped, then Kode-S proves it again. */
+  rework(id: string, request: string): Promise<void>;
   editSpec(id: string): Promise<void>;
   /** Opens the spec's OpenSpec change (proposal, design, tasks, delta specs) kept in Kode-S storage. */
   openSpec(id: string): Promise<void>;
@@ -113,7 +125,7 @@ export interface PanelDeps {
 }
 
 /** What the message box at the bottom of the chat does in the feature's current state. */
-export type ComposerMode = 'describe' | 'feedback' | 'fix' | 'disabled';
+export type ComposerMode = 'describe' | 'feedback' | 'fix' | 'rework' | 'disabled';
 
 export function composerFor(f: Feature | undefined, busy: boolean, canFix: boolean): { mode: ComposerMode; placeholder: string; button: string } {
   if (!f) return { mode: 'describe', placeholder: 'Describe the feature you want. Claude plans it read-only and may ask questions first.', button: 'Plan feature' };
@@ -124,6 +136,18 @@ export function composerFor(f: Feature | undefined, busy: boolean, canFix: boole
   }
   if (f.status === 'blocked' || f.status === 'failed' || f.status === 'cancelled') {
     return { mode: 'feedback', placeholder: 'Describe what should change, and Claude re-plans (the approval is removed). Or use Continue above.', button: 'Re-plan' };
+  }
+  // A finished feature waits for the user's review: more work continues it, and it comes back for review.
+  if ((f.status === 'passed' || f.status === 'implemented') && f.approval) {
+    const after = f.status === 'passed' ? 'Kode-S proves the feature again' : 'it comes back to you (without proof, nothing is run)';
+    return {
+      mode: 'rework',
+      placeholder:
+        f.review === 'pending'
+          ? `Review the changes. Describe anything to change and Claude continues where it stopped; then ${after}. Or press Accept above.`
+          : `Describe more changes and Claude continues the feature where it stopped; then ${after}, and you review it again.`,
+      button: 'Request rework',
+    };
   }
   if (f.status === 'implemented') {
     return { mode: 'feedback', placeholder: 'Describe what should change, and Claude re-plans (the approval is removed). Or use Add proof above.', button: 'Re-plan' };
@@ -157,12 +181,20 @@ export class FeaturePanel {
   }
 
   /** Opens a new, empty chat. The feature is created when the user sends the description. */
-  static showDraft(deps: PanelDeps, prefill?: string): FeaturePanel {
+  static showDraft(deps: PanelDeps, prefill?: string, workflow?: string): FeaturePanel {
     let p = FeaturePanel.panels.get(DRAFT);
     if (p) p.panel.reveal();
     else {
       p = new FeaturePanel(FeaturePanel.createPanel(), deps, undefined);
       FeaturePanel.panels.set(DRAFT, p);
+    }
+    // The kind of work to start with (New Bug Fix: a bug fix), also in a draft that is already open.
+    // The page can still change it.
+    const chosen = workflow ?? DEFAULT_WORKFLOW;
+    if (p.draftWorkflow !== chosen) {
+      p.draftWorkflow = chosen;
+      p.draftChoice++;
+      void p.refresh();
     }
     // A description to edit before sending (for example from a chat).
     if (prefill) {
@@ -173,6 +205,9 @@ export class FeaturePanel {
   }
 
   private prefill: string | undefined;
+  private draftWorkflow: string | undefined;
+  /** Counts the host's choices of workflow, so the page applies a new one over the user's pick. */
+  private draftChoice = 0;
 
   private static createPanel(): vscode.WebviewPanel {
     return vscode.window.createWebviewPanel('kodeS.feature', 'Kode-S: New feature', vscode.ViewColumn.Active, {
@@ -243,7 +278,13 @@ export class FeaturePanel {
     const co = this.deps.co;
     if (!this.featureId) {
       const notSetUp = (await this.deps.foldersNotSetUp?.().catch(() => [])) ?? [];
-      this.post({ type: 'state', draft: true, feature: null, spec: null, composer: composerFor(undefined, false, false), defaultBudgetUsd: this.deps.defaultBudgetUsd(), busyElsewhere: !!co.activeFeatureId, notSetUp, prefill: this.prefill });
+      const ks = this.deps.ks();
+      const workflows = workflowNames(ks).map((name) => {
+        const wf = resolveWorkflow(ks, name);
+        return { name, title: wf.title, kind: wf.kind, description: wf.description, proof: wf.proof, approval: wf.approval, testsFirst: wf.testsFirst, review: wf.review, stages: workflowStages(wf) };
+      });
+      const chosen = this.draftWorkflow && hasWorkflow(ks, this.draftWorkflow) ? this.draftWorkflow : DEFAULT_WORKFLOW;
+      this.post({ type: 'state', draft: true, feature: null, spec: null, composer: composerFor(undefined, false, false), defaultBudgetUsd: this.deps.defaultBudgetUsd(), busyElsewhere: !!co.activeFeatureId, notSetUp, prefill: this.prefill, workflows, workflow: chosen, workflowChoice: this.draftChoice });
       return;
     }
     const f = await co.getFeature(this.featureId);
@@ -257,10 +298,15 @@ export class FeaturePanel {
     for (const [name, a] of Object.entries(ks?.agents ?? {})) agents[name] = { model: a.model, effort: a.effort, description: a.description };
     const busy = co.activeFeatureId === f.id;
     const canFix = await co.canFix(f.id);
+    const wf = featureWorkflow(ks, f);
+    const changeStarted = !!spec?.tasks.some((t) => t.phase !== 'test' && f.runs.some((r) => r.kind === 'task' && r.taskId === t.id && r.status === 'completed'));
     this.post({
       type: 'state',
       draft: false,
       feature: { ...f, costUsd: liveCost ?? f.costUsd },
+      workflow: { name: wf.name, title: wf.title, kind: wf.kind, testsFirst: wf.testsFirst, review: wf.review, approval: wf.approval },
+      stages: featureStages(wf, f, !!spec, changeStarted),
+      assignable: Object.keys(ks?.agents ?? {}).filter((n) => !FIXED_ROLE_AGENTS.includes(n)),
       statusText: STATUS_TEXT[f.status],
       progress: progressText(f, spec),
       spec: spec ?? null,
@@ -296,7 +342,7 @@ export class FeaturePanel {
       }
       if (!this.featureId) {
         if (m.type !== 'send' || !m.text.trim()) return;
-        const id = await a.create(m.text, m.budgetUsd, { withoutProof: m.withoutProof });
+        const id = await a.create(m.text, m.budgetUsd, { withoutProof: m.withoutProof, workflow: m.workflow });
         if (!id) return;
         FeaturePanel.panels.delete(DRAFT);
         const other = FeaturePanel.panels.get(id);
@@ -324,11 +370,17 @@ export class FeaturePanel {
         case 'fix':
           await a.fix(id);
           break;
+        case 'accept':
+          await a.accept(id);
+          break;
         case 'withoutProof':
           await a.withoutProof(id);
           break;
         case 'addProof':
           await a.addProof(id);
+          break;
+        case 'withoutReproduction':
+          await a.continueWithoutReproduction(id);
           break;
         case 'editSpec':
           await a.editSpec(id);
@@ -346,6 +398,7 @@ export class FeaturePanel {
           const f = await this.deps.co.getFeature(id);
           const mode = composerFor(f, this.deps.co.activeFeatureId === id, await this.deps.co.canFix(id)).mode;
           if (mode === 'fix') await a.fix(id, m.text);
+          else if (mode === 'rework' && m.text.trim()) await a.rework(id, m.text.trim());
           else if (mode === 'feedback' && m.text.trim()) await a.replan(id, m.text.trim());
           break;
         }
@@ -410,7 +463,7 @@ ${PANEL_CSS}
 <footer>
   <textarea id="input" placeholder=""></textarea>
   <div class="row"><span class="hint" id="hint">Enter to send · Shift+Enter for a new line</span>
-    <span class="row flat"><label id="noProofBox" hidden title="Claude plans and implements the feature, but Kode-S runs no build or tests, so nothing is verified. Folders need no commands. You can add proof later."><input type="checkbox" id="noProof"> Without proof</label><span id="budgetBox" hidden>Budget $ <input id="budget" class="w6" type="number" min="0.5" step="0.5"></span><button id="sendBtn">Send</button></span></div>
+    <span class="row flat"><label id="workflowBox" hidden title="The kind of work: it decides how Claude plans it and which stages run (Workflows view).">Type <select id="workflow"></select></label><label id="noProofBox" hidden title="Claude plans and implements the feature, but Kode-S runs no build or tests, so nothing is verified. Folders need no commands. You can add proof later."><input type="checkbox" id="noProof"> Without proof</label><span id="budgetBox" hidden>Budget $ <input id="budget" class="w6" type="number" min="0.5" step="0.5"></span><button id="sendBtn">Send</button></span></div>
 </footer>
 <script nonce="${n}">
 (function () {
@@ -436,7 +489,7 @@ ${TRANSCRIPT_JS}
     const text = $('input').value;
     if (state.composer.mode !== 'fix' && !text.trim()) return;
     const extra = { text };
-    if (state.draft) { extra.budgetUsd = $('budget').value; if ($('noProof').checked) extra.withoutProof = true; }
+    if (state.draft) { extra.budgetUsd = $('budget').value; extra.withoutProof = $('noProof').checked; extra.workflow = $('workflow').value; }
     send('send', extra);
     $('input').value = '';
     if (state.draft) { $('sendBtn').disabled = true; $('hint').textContent = 'Starting…'; }
@@ -444,7 +497,11 @@ ${TRANSCRIPT_JS}
   $('sendBtn').addEventListener('click', submit);
   let noProofTouched = false;
   let prefilled = false;
+  let appliedChoice = -1;
   $('noProof').addEventListener('change', () => { noProofTouched = true; renderChat(); });
+  // The chosen kind of work changes the title, the stages, the welcome text and the proof default.
+  $('workflow').addEventListener('change', () => { noProofTouched = false; renderComposer(); renderHeader(); renderChat(); });
+  function draftWorkflow() { const ws = (state && state.workflows) || []; return ws.find((w) => w.name === $('workflow').value) || ws[0] || null; }
   $('input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } });
 
   function renderComposer() {
@@ -455,43 +512,52 @@ ${TRANSCRIPT_JS}
     $('sendBtn').disabled = c.mode === 'disabled' || (state.draft && state.busyElsewhere);
     $('budgetBox').hidden = !state.draft;
     $('noProofBox').hidden = !state.draft;
+    $('workflowBox').hidden = !state.draft;
+    if (state.draft) {
+      const sel = $('workflow');
+      // The user's pick stays, unless the host chose again (New Bug Fix on an open draft).
+      const keep = appliedChoice === state.workflowChoice ? sel.value || state.workflow : state.workflow;
+      if (appliedChoice !== state.workflowChoice) noProofTouched = false;
+      appliedChoice = state.workflowChoice;
+      if (sel.options.length !== state.workflows.length || [...sel.options].some((o, i) => o.value !== state.workflows[i].name)) {
+        sel.textContent = '';
+        for (const w of state.workflows) sel.append(el('option', { value: w.name, title: w.description }, w.title));
+      }
+      sel.value = state.workflows.some((w) => w.name === keep) ? keep : state.workflow;
+      const w = draftWorkflow();
+      if (w && w.kind === 'bug') { $('input').placeholder = 'Describe the bug: what you did, what happened, and what you expected instead (an error message or steps to reproduce help). Claude investigates read-only and may ask questions first.'; $('sendBtn').textContent = 'Investigate bug'; }
+    }
     if (state.draft && !$('budget').value) $('budget').value = state.defaultBudgetUsd;
-    // Folders without commands can't be proven, so the draft starts without proof (until the user changes it).
-    if (state.draft && !noProofTouched) $('noProof').checked = (state.notSetUp || []).length > 0;
+    // Folders without commands can't be proven, and a workflow without proof starts without it (until the user changes it).
+    if (state.draft && !noProofTouched) $('noProof').checked = (state.notSetUp || []).length > 0 || !!(draftWorkflow() && !draftWorkflow().proof);
     if (state.draft && state.prefill && !prefilled && !$('input').value) { $('input').value = state.prefill; prefilled = true; }
     $('hint').textContent = state.draft && state.busyElsewhere ? 'Another feature is running. Kode-S runs one feature at a time.' : 'Enter to send · Shift+Enter for a new line';
   }
 
   // ---- header
-  const STAGES = ['Describe', 'Plan', 'Approve spec', 'Implement', 'Prove', 'Done'];
-  function stage(f) {
-    switch (f.status) {
-      case 'planning': return [1, false];
-      case 'awaiting-approval': return [2, false];
-      case 'approved': case 'implementing': return [3, false];
-      case 'verifying': case 'repairing': return [4, false];
-      case 'passed': case 'implemented': return [5, false];
-      default: return [f.proof ? 4 : f.approval ? 3 : state.spec ? 2 : 1, true];
+  // The workflow's stages, with where the feature is (computed by the host: featureStages).
+  function renderSteps(stages) {
+    const steps = $('steps'); steps.textContent = '';
+    for (const st of stages) {
+      const cls = st.state === 'skip' || st.state === 'auto' ? '' : st.state === 'todo' ? '' : ' ' + st.state;
+      steps.append(el('span', { class: 'step' + cls + (st.state === 'auto' ? ' muted' : ''), title: st.title || '' }, st.state === 'skip' ? st.label : st.label + (st.state === 'auto' ? ' (auto)' : '')));
     }
   }
   const finished = (st) => st === 'passed' || st === 'implemented';
+  // A finished feature waits for the user to accept it (features finished before reviews existed count as accepted).
+  const toReview = (f) => finished(f.status) && f.review === 'pending';
   function renderHeader() {
-    const steps = $('steps'); steps.textContent = '';
     if (state.draft) {
-      $('title').textContent = 'New feature'; $('meta').textContent = 'Describe it below to start.'; $('reason').textContent = ''; $('actions').textContent = '';
-      STAGES.forEach((s, i) => steps.append(el('span', { class: 'step' + (i === 0 ? ' now' : '') }, s)));
+      const w = draftWorkflow();
+      $('title').textContent = w && w.kind === 'bug' ? 'New ' + w.title.toLowerCase() : w && w.name !== 'feature' ? 'New: ' + w.title : 'New feature';
+      $('meta').textContent = (w && w.description ? w.description + ' ' : '') + 'Describe it below to start.'; $('reason').textContent = ''; $('actions').textContent = '';
+      renderSteps(((w && w.stages) || []).map((st, i) => i === 0 ? { ...st, state: 'now' } : st));
       return;
     }
     const f = state.feature, s = state.spec;
     $('title').textContent = (s && s.title) || f.description.split('\\n')[0].slice(0, 120);
-    $('meta').textContent = state.statusText + (state.progress !== state.statusText ? ' · ' + state.progress : '') + ' · cost ' + money(f.costUsd) + ' of ' + money(f.budgetUsd) + (f.approval ? ' · spec approved' : '') + (f.skipProof && f.status !== 'implemented' ? ' · without proof' : '');
-    const [now, err] = stage(f);
-    const done = finished(f.status);
-    STAGES.forEach((name, i) => {
-      // Without proof the Prove step is skipped, not done.
-      if (name === 'Prove' && f.skipProof) { steps.append(el('span', { class: 'step', title: 'Kode-S runs no build or tests for this feature' }, 'No proof')); return; }
-      steps.append(el('span', { class: 'step' + (i < now || (i === now && done) ? ' done' : '') + (i === now && !done ? (err ? ' err' : ' now') : '') }, name));
-    });
+    $('meta').textContent = (state.workflow && state.workflow.name !== 'feature' ? state.workflow.title + ' · ' : '') + (state.progress.startsWith(state.statusText) ? state.progress : state.statusText + ' · ' + state.progress) + ' · cost ' + money(f.costUsd) + ' of ' + money(f.budgetUsd) + (f.approval ? ' · spec approved' : '') + (f.skipProof && f.status !== 'implemented' ? ' · without proof' : '');
+    renderSteps(state.stages || []);
     $('reason').textContent = f.reason || state.specError || '';
     const a = $('actions'); a.textContent = '';
     const st = f.status;
@@ -501,15 +567,21 @@ ${TRANSCRIPT_JS}
     const buildable = s && s.tasks.length > 0;
     if (st === 'awaiting-approval' || ((st === 'blocked' || st === 'stale') && s && !f.approval)) { if (buildable) btn('Approve spec', 'approve'); btn('Edit spec JSON', 'editSpec', 'secondary'); }
     if (st === 'approved') btn('Implement', 'implement');
+    if (toReview(f)) btn('Accept', 'accept');
     if (state.canFix) btn('Fix failures', 'fix');
     if ((st === 'blocked' || st === 'failed' || st === 'cancelled' || st === 'stale') && f.approval) btn('Continue', 'implement', state.canFix ? 'secondary' : '');
     if (f.budgetExhausted) btn('Raise budget and continue', 'raiseBudget');
-    if (st === 'implemented') btn('Add proof…', 'addProof');
+    if (st === 'implemented') btn('Add proof…', 'addProof', toReview(f) ? 'secondary' : '');
     if (canGoWithoutProof(f)) btn('Continue without proof', 'withoutProof', 'secondary');
-    if (st === 'failed' || st === 'blocked' || st === 'cancelled' || st === 'implemented') btn('Re-plan…', 'replan', 'secondary');
+    if (canSkipReproduction(f)) btn(state.workflow.kind === 'bug' ? 'Continue without reproducing' : 'Continue without the tests-first check', 'withoutReproduction', 'secondary');
+    if (st === 'failed' || st === 'blocked' || st === 'cancelled' || finished(st)) btn('Re-plan…', 'replan', 'secondary');
     if (st === 'passed' || st === 'stale' || st === 'approved' || st === 'implemented') btn('Edit spec JSON', 'editSpec', 'secondary');
     // Any unfinished feature can be put aside; Continue and Re-plan still work on a cancelled one.
     if (!finished(st) && st !== 'cancelled') btn('Cancel feature', 'cancel', 'secondary');
+  }
+  // The tests-first check failed (the bug was not reproduced): the user may go on anyway.
+  function canSkipReproduction(f) {
+    return !state.busy && f.status === 'blocked' && !!f.reproduction && !f.reproduction.confirmed && !f.reproduction.waived;
   }
   // Proof can be turned off whenever the feature is waiting for you and is not proven yet.
   function canGoWithoutProof(f) {
@@ -523,6 +595,21 @@ ${TRANSCRIPT_JS}
     if (state && state.draft) {
       const noProof = $('noProof').checked;
       const notSetUp = state.notSetUp || [];
+      const w = draftWorkflow();
+      if (w && w.kind === 'bug') {
+        chat.append(el('div', { class: 'welcome' },
+          el('h2', {}, 'What is broken?'),
+          el('p', {}, 'Describe the bug in the box below: what you did, what happened, and what you expected. Then:'),
+          el('ol', {},
+            el('li', {}, 'Claude investigates read-only: it follows the code path, finds the root cause, and may ask you questions here.'),
+            el('li', {}, 'It writes a fix plan: the cause, the correct behaviour, ' + (noProof ? 'and the fix.' : 'the tests that reproduce the bug, and the smallest fix.')),
+            el('li', {}, w.approval ? 'You approve the plan (or ask for changes). Nothing is changed before that.' : 'This workflow approves the plan automatically and starts the fix.'),
+            noProof ? null : el('li', {}, w.testsFirst ? 'A task writes the tests first, and Kode-S checks that they fail: that proves they reproduce the bug.' : 'The tasks write the tests with the fix.'),
+            el('li', {}, noProof ? 'Claude fixes it. Without proof, Kode-S runs no build or tests.' : 'Claude fixes the cause, and Kode-S runs your build and the tests: they must pass now.'),
+            el('li', {}, w.review ? 'You review the fix and accept it, or ask for more.' : 'It is done as soon as it passes.')),
+          notSetUp.length && !noProof ? el('p', { class: 'card c-warn' }, 'Folders without build or test commands: ' + notSetUp.join(', ') + '. Planning stops until they are set up; check "Without proof" to start anyway.') : null));
+        return;
+      }
       chat.append(el('div', { class: 'welcome' },
         el('h2', {}, 'What should Claude build?'),
         el('p', {}, 'Describe the feature in the box below, the way you would to a colleague. Then:'),
@@ -593,12 +680,20 @@ ${TRANSCRIPT_JS}
         ? 'Claude will implement the tasks in order. This feature is implemented without proof, so Kode-S runs no build or tests afterwards.'
         : 'Claude will implement the tasks in order, then Kode-S runs your build and the named tests.'), el('div', { class: 'row' }, b('Implement', 'implement')));
     } else if (st === 'passed') {
-      card('good', '✓ Passed: every criterion is proven', el('div', { class: 'row' }, el('button', { class: 'secondary', onclick: () => showTab('result') }, 'View proof')));
+      const review = toReview(f);
+      card('good', review ? '✓ Passed: every criterion is proven. Your review' : '✓ Done: proven and accepted',
+        review
+          ? el('p', {}, 'Review the changes (changed files are marked in the Folders view) and the proof. Accept closes the feature. If anything should change, describe it below: Claude continues where it stopped, then Kode-S proves the feature again and it comes back to you.')
+          : el('p', { class: 'muted' }, 'To change more, describe it below: Claude continues the feature, Kode-S proves it again, and you review it again.'),
+        el('p', { class: 'muted' }, 'For a change in scope (new acceptance criteria and proofs), use Re-plan: the tasks already done are kept.'),
+        el('div', { class: 'row' }, review ? b('Accept', 'accept') : null, el('button', { class: 'secondary', onclick: () => showTab('result') }, 'View proof'), b('Re-plan…', 'replan', 'secondary')));
     } else if (st === 'implemented') {
-      card('good', '✓ Implemented, not proven',
+      const review = toReview(f);
+      card('good', review ? '✓ Implemented, not proven. Your review' : '✓ Done: implemented, not proven, accepted',
         el('p', {}, 'Claude finished every task. This feature was implemented without proof: Kode-S ran no build or tests, so nothing is verified. Review the changes yourself (changed files are marked in the Folders view).'),
+        el('p', {}, review ? 'Accept closes the feature. If anything should change, describe it below: Claude continues where it stopped, and it comes back to you.' : 'To change more, describe it below: Claude continues the feature, and you review it again.'),
         el('p', { class: 'muted' }, 'To have it proven, set up the folders\\' build and test commands and use Add proof: Claude re-plans the proofs and writes any tests still missing, then Kode-S runs them.'),
-        el('div', { class: 'row' }, b('Add proof…', 'addProof'), b('Re-plan…', 'replan', 'secondary')));
+        el('div', { class: 'row' }, review ? b('Accept', 'accept') : null, b('Add proof…', 'addProof', review ? 'secondary' : ''), b('Re-plan…', 'replan', 'secondary')));
     } else if (state.canFix) {
       const p = f.proof;
       const failing = [...p.verify.filter((v) => !v.passed).map((v) => v.folder + ': ' + v.command + ' failed (exit ' + v.exitCode + ')'),
@@ -606,6 +701,14 @@ ${TRANSCRIPT_JS}
       card('bad', '✗ Proof failed', el('ul', {}, failing.map((l) => el('li', {}, l))),
         el('p', {}, 'Fix runs one targeted diagnosis and fix for only these failures, then proves again. Add a note below to guide it.'),
         el('div', { class: 'row' }, b('Fix failures', 'fix'), el('button', { class: 'secondary', onclick: () => showTab('result') }, 'View details')));
+    } else if (canSkipReproduction(f)) {
+      const bug = state.workflow.kind === 'bug';
+      card('warn', bug ? 'The bug is not reproduced yet' : "The tests don't all fail before the change", el('p', {}, f.reason || ''),
+        reproductionTable(f.reproduction),
+        el('p', { class: 'muted' }, bug
+          ? 'A test that passes before the fix does not show the bug, so it could not show the fix works either. Fix the tests (or describe what to change and re-plan), then Continue: Kode-S checks again. Or go on without a reproduction.'
+          : 'A required test that passes before the change does not test the change. Fix the tests (or re-plan), then Continue, or go on without this check.'),
+        el('div', { class: 'row' }, b('Continue', 'implement'), b(bug ? 'Continue without reproducing' : 'Continue without the check', 'withoutReproduction', 'secondary'), b('Re-plan…', 'replan', 'secondary')));
     } else if (st === 'blocked' || st === 'failed' || st === 'cancelled' || st === 'stale') {
       const nothing = st === 'blocked' && !f.approval && s && s.tasks.length === 0;
       // Planning stopped because folders have no commands: continuing without proof is the way on.
@@ -616,6 +719,13 @@ ${TRANSCRIPT_JS}
           !nothing && canGoWithoutProof(f) ? b('Continue without proof', 'withoutProof', needsSetup ? '' : 'secondary') : null,
           st !== 'cancelled' ? b('Cancel feature', 'cancel', 'secondary') : null));
     }
+  }
+
+  // The required tests as Kode-S ran them before the change.
+  function reproductionTable(r) {
+    if (!r || !(r.proofs || []).length) return null;
+    return el('table', {}, el('tr', {}, el('th', {}, 'Test'), el('th', {}, 'Before the change'), el('th', {}, 'Why')),
+      r.proofs.flatMap((p) => p.tests.map((t) => el('tr', {}, el('td', {}, el('code', {}, p.folder + ': ' + t.id)), el('td', { class: t.status === 'failed' ? 'ok' : 'bad' }, t.status === 'failed' ? 'fails, as it should' : t.status), el('td', {}, t.message ? el('pre', {}, t.message) : '')))));
   }
 
   // Commands the spec adds to folder setups: always shown before approval, because approving saves them.
@@ -639,6 +749,7 @@ ${TRANSCRIPT_JS}
       : el('div', { class: 'card c-warn' }, el('b', {}, 'Awaiting your approval. '), 'Nothing is implemented until you approve this spec sheet.', el('div', { class: 'row' }, el('button', { onclick: () => send('approve') }, 'Approve spec'))));
     if (s.why) root.append(el('p', {}, el('b', {}, 'Why: '), s.why));
     if (s.summary) root.append(el('p', {}, s.summary));
+    if (s.cause) root.append(el('div', { class: 'card' }, el('b', {}, 'Cause: '), el('span', {}, s.cause)));
     root.append(el('div', { class: 'row' },
       el('span', { class: 'muted' }, 'OpenSpec change ', el('code', {}, s.change || '(unnamed)')),
       el('button', { class: 'secondary', onclick: () => send('openSpec') }, 'Open as OpenSpec'),
@@ -656,11 +767,11 @@ ${TRANSCRIPT_JS}
       s.tasks.map((t) => {
         const ag = state.agents[t.agent];
         const sel = el('select', { disabled: !editable, onchange: (e) => send('setAgent', { taskId: t.id, agent: e.target.value }) },
-          Object.keys(state.agents).filter((n) => !['planner', 'diagnoser', 'assistant'].includes(n) || n === t.agent).map((n) => { const o = el('option', { value: n }, n); if (n === t.agent) o.selected = true; return o; }));
+          Object.keys(state.agents).filter((n) => (state.assignable || []).includes(n) || n === t.agent).map((n) => { const o = el('option', { value: n }, n); if (n === t.agent) o.selected = true; return o; }));
         const files = (t.files || []).length
           ? el('div', { class: 'files' }, el('span', { class: 'muted' }, 'Starts from: '), (t.files || []).map((x) => el('div', {}, el('code', {}, x.path + (x.lines ? ':' + x.lines : '')), x.new ? el('span', { class: 'pill' }, 'new') : null, x.why ? el('span', { class: 'muted' }, ' — ' + x.why) : null)))
           : null;
-        return el('tr', {}, el('td', {}, el('b', {}, t.id + ' '), t.title, t.size ? el('span', { class: 'pill' }, t.size) : null, el('div', { class: 'muted' }, t.instructions), files), el('td', {}, t.folder), el('td', {}, sel), el('td', {}, ag ? ag.model + ' · ' + ag.effort : el('span', { class: 'bad' }, 'unknown agent')));
+        return el('tr', {}, el('td', {}, el('b', {}, t.id + ' '), t.title, t.phase === 'test' ? el('span', { class: 'pill', title: 'Writes the required tests before the change; Kode-S checks they fail first.' }, state.workflow && state.workflow.kind === 'bug' ? 'reproduces the bug' : 'tests first') : null, t.size ? el('span', { class: 'pill' }, t.size) : null, el('div', { class: 'muted' }, t.instructions), files), el('td', {}, t.folder), el('td', {}, sel), el('td', {}, ag ? ag.model + ' · ' + ag.effort : el('span', { class: 'bad' }, 'unknown agent')));
       })));
     root.append(el('h2', {}, 'Proofs'));
     if (f.skipProof) root.append(el('p', { class: 'muted' }, 'None: this feature is implemented without proof. Kode-S runs no build or tests, so nothing is verified.'));
@@ -678,6 +789,13 @@ ${TRANSCRIPT_JS}
     if (state.draft) return;
     const f = state.feature, s = state.spec;
     root.append(el('p', {}, el('b', {}, 'Status: '), state.statusText, f.reason ? ' — ' + f.reason : ''));
+    if (f.reproduction) {
+      const bug = state.workflow && state.workflow.kind === 'bug';
+      const r = f.reproduction;
+      root.append(el('h2', {}, bug ? 'Reproduction (before the fix)' : 'Before the change'),
+        el('p', { class: r.confirmed ? 'ok' : 'bad' }, r.confirmed ? (bug ? '✓ Every test failed before the fix: they reproduce the bug.' : '✓ Every required test failed before the change.') : '✗ ' + (r.reason || 'Not every test failed.') + (r.waived ? ' You chose to go on anyway.' : '')),
+        reproductionTable(r) || el('span'));
+    }
     const proof = f.proof;
     if (!proof) root.append(el('p', { class: 'muted' }, f.skipProof ? 'Not proven: this feature is implemented without proof, so Kode-S runs no build or tests.' : 'Proof has not run yet.'));
     if (s && proof) {
@@ -697,10 +815,15 @@ ${TRANSCRIPT_JS}
       if (failedCmds.length) { root.append(el('h2', {}, 'Failed commands')); for (const v of failedCmds) root.append(el('div', {}, el('code', {}, v.folder + ':' + v.command), ' exit ' + v.exitCode), el('pre', {}, v.outputTail || '')); }
       if (proof.reason && !proof.passed) root.append(el('p', { class: 'bad' }, proof.reason));
     }
+    if ((f.reworks || []).length) {
+      root.append(el('h2', {}, 'Rework you asked for'));
+      root.append(el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'Asked'), el('th', {}, 'Request')),
+        f.reworks.map((r, i) => el('tr', {}, el('td', {}, String(i + 1)), el('td', {}, new Date(r.at).toLocaleString()), el('td', {}, r.request)))));
+    }
     if (f.repairs.length) {
       root.append(el('h2', {}, 'Repairs and fixes'));
       root.append(el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'Diagnosis'), el('th', {}, 'Strategy'), el('th', {}, 'Outcome')),
-        f.repairs.map((r) => el('tr', {}, el('td', {}, r.cycle + (r.requested ? ' (Fix)' : '')), el('td', {}, r.diagnosis, r.note ? el('div', { class: 'muted' }, 'Your note: ' + r.note) : null), el('td', {}, r.strategy), el('td', { class: r.outcome === 'passed' ? 'ok' : 'bad' }, r.outcome)))));
+        f.repairs.map((r) => el('tr', {}, el('td', {}, r.cycle + (r.requested ? ' (Fix)' : '') + (r.rework ? ' (rework ' + r.rework + ')' : '')), el('td', {}, r.diagnosis, r.note ? el('div', { class: 'muted' }, 'Your note: ' + r.note) : null), el('td', {}, r.strategy), el('td', { class: r.outcome === 'passed' ? 'ok' : 'bad' }, r.outcome)))));
     }
     root.append(el('h2', {}, 'Cost per run'));
     const kt = (n) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0);

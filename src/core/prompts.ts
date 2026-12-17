@@ -1,6 +1,7 @@
 import * as path from 'node:path';
-import type { Criterion, FolderSetup, Kodespace, ProofResult, RepairAttempt, Spec, SpecTask, CommandOutcome } from './types';
+import type { Criterion, FolderSetup, Kodespace, ProofResult, RepairAttempt, Reproduction, Spec, SpecTask, CommandOutcome, WorkflowKind } from './types';
 import { FIXED_ROLE_AGENTS } from './types';
+import { kodesToolName } from './agent';
 import { extractJson } from './spec';
 import { SUPPORTED_REPORTS } from './reports';
 
@@ -161,6 +162,117 @@ export const KODE_S_ROLE_NO_PROOF = [
 export interface PromptProofOptions {
   /** The feature is implemented without proof. */
   skipProof?: boolean;
+  /** Planning: the planner submits the spec with Kode-S's submit_spec tool. */
+  submitSpec?: boolean;
+  /** Tasks and fixes: the folder commands Kode-S's check tool runs (none: no check tool). */
+  checkCommands?: string[];
+  /** Tasks and fixes: Kode-S runs the folder's build and required tests before the run may finish. */
+  finishCheck?: boolean;
+  /** False when that finish check only builds (a later task in the folder completes its tests). */
+  finishCheckTests?: boolean;
+  /** The user's answers to Claude's questions so far in this feature (re-plans, tasks, new sessions). */
+  answers?: { question: string; answer: string }[];
+  /** The feature's workflow: what kind of work it is and how it runs (planning and tasks). */
+  workflow?: PromptWorkflow;
+  /** Tasks that make the change: the required tests as Kode-S ran them before it (tests first). */
+  reproduction?: Reproduction;
+  /** A task that writes the tests first: they must fail when it finishes. */
+  failingFirst?: boolean;
+}
+
+/** What prompts need to know about a feature's workflow. */
+export interface PromptWorkflow {
+  kind: WorkflowKind;
+  title: string;
+  /** The required tests are written first and must fail before the change. */
+  testsFirst: boolean;
+  /** The agent tasks go to unless another fits better. */
+  coder: string;
+  /** The kodespace's own rules for this kind of work. */
+  instructions?: string;
+}
+
+// ---------------------------------------------------------------- what later runs need to know
+
+/** What a completed task, fix or rework said it did: one line of the record later runs get. */
+export interface WorkNote {
+  /** "T1", "Fix (repair 2)", "Rework 1 ("…")". */
+  label: string;
+  folder: string;
+  handoff: string;
+}
+
+/** What a diagnosis needs to know beyond the spec and the failures. */
+export interface FeatureMemory {
+  /** What the completed tasks, fixes and reworks did, oldest first. */
+  work?: WorkNote[];
+  /** What the user asked to change after reviewing the feature, oldest first. */
+  reworks?: string[];
+  answers?: { question: string; answer: string }[];
+}
+
+const WORK_CHARS = 8000;
+const oneLine = (text: string, max: number) => {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+};
+
+/** The record of earlier work, newest kept when it is long. Empty without notes. */
+export function workSection(heading: string, notes: readonly WorkNote[] = []): string {
+  if (!notes.length) return '';
+  const lines = notes.map((n) => `- ${n.label} in ${n.folder}: ${n.handoff.trim() || '(no summary)'}`);
+  let first = lines.length;
+  let total = 0;
+  while (first > 0 && total + lines[first - 1].length < WORK_CHARS) total += lines[--first].length + 1;
+  const left = first ? [`- (${first} earlier note${first === 1 ? '' : 's'} left out)`] : [];
+  return `${heading}\n${[...left, ...lines.slice(first)].join('\n')}`;
+}
+
+/** The user's answers to Claude's questions, the latest 20. Empty without answers. */
+export function answersSection(answers: readonly { question: string; answer: string }[] = []): string {
+  if (!answers.length) return '';
+  return `## The user's answers to earlier questions
+The user answered these during this feature. They still hold unless the spec says otherwise.
+${answers
+  .slice(-20)
+  .map((a) => `- ${oneLine(a.question, 300)}\n  Answer: ${oneLine(a.answer, 500)}`)
+  .join('\n')}`;
+}
+
+/** Rework the user asked for: later repairs must keep it. Empty without rework. */
+export function reworksSection(reworks: readonly string[] = []): string {
+  if (!reworks.length) return '';
+  return `## Changes the user asked for after reviewing (keep them)
+${reworks.map((r, i) => `- Rework ${i + 1}: ${oneLine(r, 600)}`).join('\n')}
+If a required test still expects the behaviour from before one of these changes, the test's expectation is what needs to change (keep its name), not the code.`;
+}
+
+/** How a task or fix checks its own work: Kode-S's check tool, and the finish check. Empty without the tool. */
+export function checkSection(opts: PromptProofOptions): string {
+  if (!opts.checkCommands?.length) return '';
+  const lines = [
+    '## Check your work as you go',
+    `- Run this folder's commands with the ${kodesToolName('check')} tool (${opts.checkCommands.map((c) => `"${c}"`).join(', ')}). It runs them exactly as Kode-S does, without asking the user, and returns only what failed. Use it instead of Bash for these commands, and don't pipe them through tail or grep.`,
+  ];
+  if (opts.failingFirst) {
+    lines.push(
+      '- Run the tests you write with the check tool: it reports the tests this feature requires in this folder when you name none. Here they should FAIL, each on an assertion about the behaviour; the check tool reports FAILED for them, which is what this task needs.',
+      '- When you finish, Kode-S runs these tests itself: each must exist and fail. If one passes already or is missing, it sends you back to fix that test.',
+    );
+  } else if (!opts.skipProof) {
+    lines.push(
+      '- Write the required tests early and run them with the check tool: it reports the tests this feature requires in this folder when you name none. Fix what fails before you finish. An instruction not to run the tests means not to run them yourself in the shell; the check tool runs them the way the proof does.',
+    );
+  }
+  if (opts.finishCheck && !opts.failingFirst) {
+    lines.push(
+      opts.finishCheckTests === false
+        ? "- When you finish, Kode-S runs this folder's build itself (a later task in this folder completes its required tests). If it fails, Kode-S sends you the failures to fix before the run ends."
+        : "- When you finish, Kode-S runs this folder's build and required tests itself. If they fail, it sends you the failures to fix before the run ends, so finish when the check tool shows them passing.",
+    );
+  }
+  lines.push('- Edit files with the Edit and Write tools, not with shell commands (sed -i, redirections, tee): shell edits wait for the user to approve them.');
+  return lines.join('\n');
 }
 
 export function planningPrompt(
@@ -175,9 +287,13 @@ export function planningPrompt(
 ): string {
   const hasMaps = Object.values(contexts).some(Boolean);
   const skip = !!opts.skipProof;
-  return `Plan this feature. Do not change any files: inspect the folders read-only.
+  const wf = opts.workflow;
+  const bug = wf?.kind === 'bug';
+  const testsFirst = !!wf?.testsFirst && !skip;
+  const coder = wf?.coder ?? 'coder';
+  return `${bug ? 'Investigate this bug and plan its fix' : 'Plan this feature'}. Do not change any files: inspect the folders read-only.
 
-## Feature
+## ${bug ? 'Bug report' : 'Feature'}
 ${description}
 
 ## Kodespace folders${skip ? '' : ' and what each can prove today'}
@@ -203,7 +319,7 @@ ${
 - When behaviour the feature relies on already exists and an existing test already covers it, prove that criterion with the existing test's exact ID and add no task for it.`
 }
 - For each task, list in "files" the files the implementing agent will change or create (paths relative to the task folder, with line ranges when you know them, and "new": true for files it creates), plus at most three existing files to read for patterns to follow. Keep it to what the task needs: usually no more than 8 entries. Do not list CLAUDE.md or .claude/ files (they load automatically) or files in other folders (the task can only edit its own folder; describe what it needs from another folder, such as an endpoint's shape, in the instructions). Estimate each task's "size".
-
+${bug ? `\n${BUG_PLANNING}\n` : ''}
 ${
   Object.values(configs).some((c) => c && (c.claudeMd || c.skills.length || c.subagents.length))
     ? `## Use each folder's own Claude setup
@@ -224,16 +340,53 @@ Kode-S writes every spec as an OpenSpec change (proposal, tasks and delta specs)
 - At most 10 criteria. Requirement names are unique within a capability.
 
 ${skip ? NO_PROOF_PLANNING : PROOF_PLANNING}
-
+${testsFirst ? `\n${testsFirstPlanning(bug)}\n` : ''}
 ## Rules
-- Keep the spec proportional to the request: normally one task per folder that changes.
-- Each task has one folder and one agent from the list above (default "coder").
+- Keep the spec proportional to the request: normally one task per folder that changes${testsFirst ? ', plus a test task where tests are written' : ''}.
+- Each task has one folder and one agent from the list above (default "${coder}").
 - If something essential is unclear, ask with AskUserQuestion before answering.
-${feedback ? `\n## Feedback on the previous plan\n${feedback}\n` : ''}${previousSpec ? `\n## Previous spec\n\`\`\`json\n${JSON.stringify(previousSpec, null, 2)}\n\`\`\`\n` : ''}
+- Write every decision from the user's answers into the spec (a criterion, a scenario or a task's instructions): the agents that implement it don't see this conversation.
+${wf?.instructions ? `\n## Rules of this kodespace for ${wf.title.toLowerCase()} work\n${wf.instructions}\n` : ''}${opts.answers?.length ? `\n${answersSection(opts.answers)}\n` : ''}${feedback ? `\n## Feedback on the previous plan\n${feedback}\n` : ''}${previousSpec ? `\n## Previous spec\n\`\`\`json\n${JSON.stringify(previousSpec, null, 2)}\n\`\`\`\n` : ''}
 ## Answer
-Reply with only the spec as JSON in this shape:
-${skip ? `${SPEC_SCHEMA_NO_PROOF}\nFor this feature "proofs" is [] and "setup" is left out: it is implemented without proof.` : SPEC_SCHEMA}`;
+${opts.submitSpec ? SUBMIT_SPEC_ANSWER : 'Reply with only the spec as JSON in this shape:'}
+${specSchema(skip, bug, testsFirst)}`;
 }
+
+/** The spec's JSON shape for the planner: a bug adds "cause", tests first adds the test tasks' "phase". */
+function specSchema(skip: boolean, bug: boolean, testsFirst: boolean): string {
+  let schema = skip ? SPEC_SCHEMA_NO_PROOF : SPEC_SCHEMA;
+  if (bug) {
+    schema = schema
+      .replace('"change": "add-todo-persistence"', '"change": "fix-cart-total-rounding"')
+      .replace(/\n {2}"summary": [^\n]*/, (line) => `${line}\n  "cause": "the root cause: the files and lines, and why the code does the wrong thing",`);
+  }
+  const notes: string[] = [];
+  if (skip) notes.push('For this feature "proofs" is [] and "setup" is left out: it is implemented without proof.');
+  if (testsFirst) notes.push('A task that writes the required tests before the change has "phase": "test"; leave "phase" out of every other task.');
+  return [schema, ...notes].join('\n');
+}
+
+/** How a bug is investigated, for the planner of a bug workflow. */
+const BUG_PLANNING = `## How to investigate the bug
+- Find the root cause, not the symptom: follow the code path from the entry point in the report (the page, endpoint, command or function) to the code that does the wrong thing. Write the chain from cause to symptom in "cause", naming the files and lines.
+- Check which tests cover that code, and why they did not catch the bug.
+- Each criterion states the correct behaviour that is broken now (with SHALL or MUST), and its scenario follows the report's steps: GIVEN and WHEN reproduce the bug, THEN states the expected result. Usually one to three criteria.
+- Plan the smallest fix of the cause. No refactoring, renaming or behaviour nobody reported, and no special case for the reported input.
+- "change" starts with "fix-".
+- If you can't find the cause, or the report leaves out something that changes where the bug can be, ask with AskUserQuestion.`;
+
+/** The tests-first rules of the planning prompt. */
+function testsFirstPlanning(bug: boolean): string {
+  const change = bug ? 'fix' : 'change';
+  return `## The tests come first
+Kode-S runs the required tests before the ${change} is made, and every one of them must FAIL then: that shows ${bug ? 'they reproduce the bug' : 'they test behaviour that does not exist yet'}. After the ${change}, they must pass.
+- Put the writing of the required tests in their own task with "phase": "test", in each folder where tests are written, before the task that ${bug ? 'fixes the cause' : 'makes the change'}. A test task writes only tests (and the helpers or fixtures they need) and must not change the code they test. Kode-S runs every test task first, checks that the tests fail, then runs the other tasks.
+- The tests assert the ${bug ? 'correct' : 'new'} behaviour, so they fail now ${bug ? 'because of the bug' : 'because it is not built yet'} and pass once the ${change} is in. ${bug ? 'Never assert the broken behaviour.' : ''}
+- ${bug ? 'When an existing test already fails because of the bug, prove with it and add no test task for it.' : 'An existing test can only be a required test here if it fails today.'} A test that exists and passes today can't be a required test: it would not fail first.`.replace(/ \n/g, '\n');
+}
+
+/** The planner's answer when it has Kode-S's submit_spec tool. */
+const SUBMIT_SPEC_ANSWER = `Submit the spec with the ${kodesToolName('submit_spec')} tool. Kode-S checks it at once against the folders and the code, and replies with anything it can't approve. Correct those problems and submit the whole spec again until Kode-S accepts it, then end your turn with one short sentence. Don't repeat the spec in your reply. The spec is a JSON object in this shape:`;
 
 /** The proof sections of the planning prompt. */
 const PROOF_PLANNING = `## How the feature will be proven
@@ -242,7 +395,8 @@ Every acceptance criterion must be proven by tests that Kode-S runs itself and r
 - Use **"kind": "ui"** (UI automation, for example Playwright) for behaviour a user sees or clicks through in a UI, when an integration test can't show it. A UI change (a page, a form, a button) is proven by UI automation in the folder that has the UI, not by tests of the backend it calls.
 - The proof's "command" must be a command listed above for that folder that writes a report, or one you add under "setup". Never use any other command name.
 - "tests" lists the exact test IDs as the report will show them. For Vitest/Jest use the full name: describe titles and the test title joined with single spaces. For Playwright use describe titles and the test title joined with single spaces. For JUnit use "classname.name" (pytest: "tests.test_file.TestClass.test_name"; Maven/Gradle: "package.Class.method"; Go: the test function name; PHPUnit: "Namespace.Class.testMethod"; GoogleTest: "Suite.Name"). For Mocha and RSpec use the full title (describe titles and the test title joined with single spaces); for Dart use the group and test names joined with spaces. For TRX use the xUnit DisplayName when the test sets one, otherwise the fully qualified method name. For a {"tests":[{"id","status"}]} report use the runner's own IDs.
-- The tasks must write the tests for new behaviour. Do not add tasks that only run tests, because Kode-S runs them.
+- The tasks must write the tests for new behaviour. Do not add tasks that only run tests.
+- Each task runs its folder's build and required tests while it works (Kode-S gives it a tool for that, and checks again before the task may finish). Never tell a task not to run its tests or not to build: a task that can't see its own failures leaves them for a costly repair.
 
 ## Adding a proof command
 If a criterion can only be proven in a folder that has no suitable command with a report:
@@ -261,14 +415,19 @@ ${
     ? 'Fix these problems. This feature is implemented without proof, so keep "proofs" empty and leave out "setup".'
     : `Fix these problems. Every criterion needs a proof that uses a command listed for its folder, or a command you add under "setup" (only for a runner that exists or that a task creates). Use exact test IDs. If something can't be proven, ask the user with AskUserQuestion or drop the criterion and say so in the summary.`
 }
-Reply with only the corrected spec as JSON, in the same shape as before.`;
+${
+  opts.submitSpec
+    ? `Submit the corrected spec with the ${kodesToolName('submit_spec')} tool until Kode-S accepts it, then end your turn with one short sentence.`
+    : 'Reply with only the corrected spec as JSON, in the same shape as before.'
+}`;
 }
 
 export function taskPrompt(
   spec: Spec,
   task: SpecTask,
   ks: Kodespace,
-  handoffs: { taskId: string; folder: string; handoff: string }[],
+  /** What the completed tasks, fixes and reworks did, oldest first. */
+  handoffs: WorkNote[],
   resumeNote?: string,
   folderContext?: string,
   claude?: FolderConfigInfo,
@@ -276,7 +435,17 @@ export function taskPrompt(
 ): string {
   const proofs = spec.proofs.filter((p) => p.folder === task.folder);
   const claudeSection = folderClaudeSection(claude, 'write');
-  const tests = opts.skipProof
+  const bug = opts.workflow?.kind === 'bug';
+  const testFirst = task.phase === 'test' && !!opts.failingFirst;
+  const checks = checkSection({ ...opts, failingFirst: testFirst });
+  const tests = testFirst
+    ? `## Tests to write now (they must FAIL until the ${bug ? 'bug is fixed' : 'change is made'})
+${proofs.map((p) => `- ${p.criterion} (${p.kind === 'ui' ? 'UI automation' : 'integration test'}) via "${p.command}": ${p.tests.map((t) => JSON.stringify(t)).join(', ')}`).join('\n') || '- none in this folder'}
+Write these tests with exactly these names, so they appear with these IDs in the report.
+- Each one asserts the ${bug ? 'correct behaviour from the criteria, so it fails now because of the bug' : 'new behaviour from the criteria, so it fails now because the change is not made yet'}, and will pass once a later task ${bug ? 'fixes the cause' : 'makes the change'}.${bug ? ' Never assert the broken behaviour.' : ''}
+- Only write tests (and the helpers or fixtures they need). Do not change the code under test${bug ? ' and do not fix the bug' : ''}: a later task does that.
+- Each test must run and fail on an assertion about the behaviour, not on a compile error, a missing import or a typo. Kode-S checks that every one is in the report and fails.`
+    : opts.skipProof
     ? `## Tests (this feature is implemented without proof)
 Kode-S runs no build or tests for this feature and verifies nothing, so check your own work:
 - Where this folder has tests, add or update tests for the new behaviour the way the folder writes them, so the feature can be proven later.
@@ -285,12 +454,16 @@ Kode-S runs no build or tests for this feature and verifies nothing, so check yo
 ${proofs.length ? proofs.map((p) => `- ${p.criterion} (${p.kind === 'ui' ? 'UI automation' : 'integration test'}) via "${p.command}": ${p.tests.map((t) => JSON.stringify(t)).join(', ')}`).join('\n') : '- none in this folder'}
 Write these tests with exactly these names, so they appear with these IDs in the report.`;
   const start = (task.files ?? []).map((f) => `- ${f.path}${f.lines ? ` (lines ${f.lines})` : ''}${f.new ? ' (new file)' : ''}${f.why ? `: ${f.why}` : ''}`);
-  return `${resumeNote ? `${resumeNote}\n\n` : ''}Implement task ${task.id} of the approved spec "${spec.title}" in folder "${task.folder}" (${ks.folders[task.folder]?.path}).
+  const lead = testFirst
+    ? `Write the tests first: task ${task.id} of the approved spec "${spec.title}" in folder "${task.folder}" (${ks.folders[task.folder]?.path}). This task only writes the required tests; a later task ${bug ? 'fixes the bug' : 'makes the change'}.`
+    : `Implement task ${task.id} of the approved spec "${spec.title}" in folder "${task.folder}" (${ks.folders[task.folder]?.path}).`;
+  const reproduced = !testFirst && opts.reproduction ? reproductionSection(opts.reproduction, task.folder, bug) : '';
+  return `${resumeNote ? `${resumeNote}\n\n` : ''}${lead}
 
 ## Task
 ${task.title}
 ${task.instructions}
-${
+${spec.cause ? `\n## ${bug ? "The bug's cause" : 'Cause'} (from the investigation)\n${spec.cause}\n` : ''}${
   start.length
     ? `
 ## Start here
@@ -303,15 +476,44 @@ ${start.join('\n')}
 ${spec.criteria.map((c) => `- ${c.id}: ${c.text}${scenarioLines(c)}`).join('\n')}
 
 ${tests}
-
-${handoffs.length ? `## Notes from earlier tasks\n${handoffs.map((h) => `- ${h.taskId} (${h.folder}): ${h.handoff}`).join('\n')}\n\n` : ''}## When you are done
+${reproduced ? `\n${reproduced}\n` : ''}${checks ? `\n${checks}\n` : ''}
+${[answersSection(opts.answers), workSection('## Notes from earlier work (oldest first)', handoffs)].filter(Boolean).map((x) => `${x}\n\n`).join('')}## When you are done
 End your final message with a line that starts with "HANDOFF:" followed by a short summary of what you changed and anything a later task needs to know.`;
 }
 
+/**
+ * The required tests as Kode-S ran them before the change: they failed, as they should. A task that
+ * makes the change starts from these failures. Empty when the folder has none.
+ */
+export function reproductionSection(r: Reproduction, folder: string, bug: boolean): string {
+  const tests = r.proofs.filter((p) => p.folder === folder).flatMap((p) => p.tests);
+  if (!tests.length) return '';
+  const lines = tests.map((t) => `- ${t.status}: ${t.id}${t.message ? `\n  ${t.message.replace(/\s+/g, ' ').trim().slice(0, 400)}` : ''}`);
+  const how = r.confirmed
+    ? `Kode-S ran them before your task: each one fails, as expected${bug ? ', so they reproduce the bug' : ''}. Make them pass.`
+    : 'Kode-S ran them before your task, and not every one failed (the user chose to go on anyway). Make them all pass.';
+  return `## The required tests before your ${bug ? 'fix' : 'change'}\n${how}\n${lines.join('\n')}`;
+}
+
+const HANDOFF_CHARS = 1500;
+
+/** The text after a message's last HANDOFF:, or the end of the message when it has none. */
 export function extractHandoff(finalMessage: string): string {
   const idx = finalMessage.lastIndexOf('HANDOFF:');
-  const text = idx >= 0 ? finalMessage.slice(idx + 'HANDOFF:'.length) : finalMessage;
-  return text.trim().slice(0, 1500);
+  if (idx >= 0) return finalMessage.slice(idx + 'HANDOFF:'.length).trim().slice(0, HANDOFF_CHARS);
+  const text = finalMessage.trim();
+  return text.length > HANDOFF_CHARS ? `…${text.slice(-(HANDOFF_CHARS - 1))}` : text;
+}
+
+/**
+ * A run's handoff. When the finish check sent Claude back after it wrote its HANDOFF, the final
+ * message only covers the fix: the handoff is the earlier one, followed by what came after.
+ */
+export function runHandoff(finalMessage: string, handoffMessage?: string): string {
+  if (!handoffMessage || finalMessage.includes('HANDOFF:')) return extractHandoff(finalMessage);
+  const earlier = extractHandoff(handoffMessage);
+  const after = oneLine(finalMessage, 400);
+  return after ? `${earlier} Then, after Kode-S's checks: ${after}`.slice(0, HANDOFF_CHARS + 420) : earlier;
 }
 
 /** One line per failing command or test: the only things a repair may target. */
@@ -342,15 +544,21 @@ export function diagnosisPrompt(
   previous: RepairAttempt[],
   note?: string,
   claude?: FolderConfigInfo,
+  memory: FeatureMemory = {},
 ): string {
   const failedVerify = verify.filter((v) => !v.passed);
+  const known = [
+    workSection("## What has been done so far (each run's handoff, oldest first)", memory.work),
+    reworksSection(memory.reworks),
+    answersSection(memory.answers),
+  ].filter(Boolean);
   const failedProofs = proofs.filter((p) => !p.passed);
   const claudeSection = folderClaudeSection(claude, 'read-only');
   return `Proof failed for the feature "${spec.title}". Diagnose the cause read-only. Do not change files.
-${note ? `\n## What the user says about this failure\n${note}\n` : ''}${claudeSection ? `\n${claudeSection}\n` : ''}
+${note ? `\n## What the user says about this failure\n${note}\n` : ''}${spec.cause ? `\n## The bug this work fixes, as the investigation found it\n${spec.cause}\n` : ''}${claudeSection ? `\n${claudeSection}\n` : ''}
 ## Failures to fix (only these)
 ${failureList(verify, proofs).map((l) => `- ${l}`).join('\n') || '- none reported'}
-
+${known.length ? `\n${known.join('\n\n')}\n` : ''}
 ## Failed commands
 ${failedVerify.map((v) => `### ${v.folder}: ${v.command} (exit ${v.exitCode})\n\`\`\`\n${v.outputTail ?? ''}\n\`\`\``).join('\n') || '- none'}
 
@@ -398,9 +606,14 @@ export function fixPrompt(
   failures: string[] = [],
   note?: string,
   claude?: FolderConfigInfo,
-  opts: { continued?: boolean } = {},
+  opts: { continued?: boolean; memory?: FeatureMemory } & PromptProofOptions = {},
 ): string {
   const claudeSection = folderClaudeSection(claude, 'write');
+  const checks = checkSection(opts);
+  // A new session knows nothing of the feature: it gets the record of what was done in this folder.
+  const known = opts.continued
+    ? []
+    : [workSection(`## What earlier runs did in "${d.folder}" (oldest first)`, opts.memory?.work), reworksSection(opts.memory?.reworks), answersSection(opts.memory?.answers)].filter(Boolean);
   const lead = opts.continued
     ? `Kode-S ran the build and the required tests after your work above, and some failed. Repair ${cycle} for the feature "${spec.title}" in folder "${d.folder}": use what you already know about this code, but read the files again before you edit them, because later tasks or repairs may have changed them. Only these failures remain.`
     : `Repair ${cycle} for the feature "${spec.title}" in folder "${d.folder}". The feature is already implemented; only these failures remain.`;
@@ -408,7 +621,7 @@ export function fixPrompt(
 
 ## Failures to fix (only these)
 ${failures.map((l) => `- ${l}`).join('\n') || '- see the diagnosis'}
-${note ? `\n## What the user says\n${note}\n` : ''}${claudeSection ? `\n${claudeSection}\n` : ''}
+${note ? `\n## What the user says\n${note}\n` : ''}${known.length ? `\n${known.join('\n\n')}\n` : ''}${claudeSection ? `\n${claudeSection}\n` : ''}
 ## Diagnosis
 ${d.diagnosis}
 
@@ -417,10 +630,74 @@ ${d.strategy}
 
 ## Instructions
 ${d.instructions}
-
+${checks ? `\n${checks}\n` : ''}
 ${REPAIR_SCOPE}
 Fix the code, not the test IDs the spec requires.
 End your final message with a line that starts with "HANDOFF:" and a short summary of exactly what you changed.`;
+}
+
+export interface ReworkPromptOptions extends PromptProofOptions {
+  round: number;
+  folder: string;
+  /** The feature's folders, in the order the rework runs in them. */
+  folders: string[];
+  /** What this rework already changed in the folders before this one. */
+  earlier?: { folder: string; handoff: string }[];
+  /** Continues the session that last worked in this folder; a new session gets the feature's context. */
+  continued?: boolean;
+  /** What the feature's runs did in this folder, oldest first (for a new session). */
+  work?: WorkNote[];
+  claude?: FolderConfigInfo;
+}
+
+/**
+ * Rework: the user reviewed the finished feature and asks for more. Kode-S runs the request in each
+ * of the feature's folders in turn, continuing the session that last worked there.
+ */
+export function reworkPrompt(spec: Spec, request: string, o: ReworkPromptOptions): string {
+  const claudeSection = folderClaudeSection(o.claude, 'write');
+  const checks = checkSection(o);
+  const shared = o.folders.length > 1;
+  const finished = o.skipProof ? 'implemented' : 'implemented and proven';
+  const lead = o.continued
+    ? `The user reviewed the feature "${spec.title}" now that it is ${finished}, and asks for more work: rework ${o.round}, in folder "${o.folder}". Use what you already know about this code, but read the files again before you edit them: they may have changed since your last turn, and the user may have edited them too.`
+    : `The feature "${spec.title}" is ${finished}. The user reviewed it and asks for more work: rework ${o.round}, in folder "${o.folder}". Read the code the feature changed before you edit it.`;
+  const required = o.skipProof ? [] : [...new Set(spec.proofs.filter((p) => p.folder === o.folder).flatMap((p) => p.tests))];
+  const scope = [
+    'Make the change the user asks for, and only that. Do not redo the feature\'s tasks, refactor, rename, reformat or touch unrelated files.',
+    'Keep the rest of the feature working: its acceptance criteria still hold unless the request changes them.',
+    ...(o.skipProof
+      ? []
+      : [
+          'When the request changes behavior that a test checks, update that test to the new behavior. Keep the IDs of the tests the spec requires: do not rename, skip or delete them.',
+          'When the request adds behavior, add tests for it next to the existing ones.',
+        ]),
+    'If the request can be read more than one way, make the most reasonable reading and say in your final message what you assumed.',
+  ];
+  const sections = [
+    lead,
+    `## What the user asks\n${request}`,
+    shared
+      ? `## Your part\nThis feature spans the folders ${o.folders.map((a) => `"${a}"`).join(', ')}. Kode-S runs this request in each of them in turn, and you work in "${o.folder}" only. Make the part of the change that belongs here. If nothing in "${o.folder}" needs to change, change nothing and say so.`
+      : '',
+    o.earlier?.length ? `## Already done for this request\n${o.earlier.map((e) => `- ${e.folder}: ${e.handoff || '(no summary)'}`).join('\n')}` : '',
+    o.continued
+      ? ''
+      : [
+          `## The feature\n${spec.summary ?? ''}`.trim(),
+          `Acceptance criteria:\n${spec.criteria.map((c) => `- ${c.id}: ${c.text}`).join('\n')}`,
+          workSection(`What was done in "${o.folder}" so far (oldest first):`, o.work),
+          answersSection(o.answers),
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+    required.length ? `## Tests the spec requires in "${o.folder}"\n${required.map((t) => `- ${t}`).join('\n')}` : '',
+    claudeSection,
+    checks,
+    `## Scope\n${scope.map((l) => `- ${l}`).join('\n')}`,
+    `End your final message with a line that starts with "HANDOFF:" and a short summary of exactly what you changed${shared ? ` (or that nothing in "${o.folder}" needed to change)` : ''}.`,
+  ];
+  return sections.filter(Boolean).join('\n\n');
 }
 
 /** Two strategies are "the same" when their normalized word sets mostly overlap. */

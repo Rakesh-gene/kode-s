@@ -34,22 +34,81 @@ An **agent** is a named profile in the kodespace that Kode-S starts Claude with.
 | `instructions` | Optional text appended to the agent's system prompt |
 | `budget_usd` | Optional cost limit per run (default from settings) |
 | `timeout_minutes` | Optional active-work limit per run (default 60) |
+| `tools` | Optional tools the agent is given: `commands`, `git`, `web` (see [Agent tools](#agent-tools-and-mcp-servers)) |
+| `mcp` | Optional MCP servers of the kodespace the agent is given |
 
-Agents have roles:
+Agents have roles. The [workflow](#workflows) of a feature says which agent plans, codes and diagnoses; these are the defaults:
 
 | Role | Agent used | Runs |
 | --- | --- | --- |
-| Planning | `planner` | Read-only |
-| Implementation | The agent named on each spec task (default `coder`) | Writes in the task's folder |
+| Planning a feature | `planner` | Read-only |
+| Investigating a bug | `investigator` | Read-only, with `commands` and `git` |
+| Implementation | The agent named on each spec task (default: the workflow's coder, `coder`) | Writes in the task's folder |
 | Repair diagnosis | `diagnoser` | Read-only |
 | Repair fix | The failing task's agent | Writes in that folder |
 | Chats | `assistant` (or another agent chosen in the chat) | Read-only unless the chat allows commands or edits, which ask (see [Chat](#chat)) |
 
-A new kodespace starts with the `planner`, `coder` and `diagnoser`, each with a description and role instructions: how to plan the gap and write provable criteria, how to keep a change in scope and write the required tests, and how to find a failure's root cause and propose the smallest fix. The texts are in `src/core/defaultAgents.ts`. Each one has a step-by-step workflow, a quality bar and the mistakes to avoid. They are ordinary agent fields, so the user can edit them. Existing kodespaces keep the texts they have.
+`planner`, `investigator`, `diagnoser` and `assistant` keep their names and can't be deleted, and an agent a workflow uses can't be deleted or renamed until the workflow uses another one. A kodespace made before bug fixes existed gets the `investigator` when it is opened, with the planner's model and effort.
+
+A new kodespace starts with the `planner`, `investigator`, `coder` and `diagnoser`, each with a description and role instructions: how to plan the gap and write provable criteria, how to keep a change in scope and write the required tests, and how to find a failure's root cause and propose the smallest fix. The texts are in `src/core/defaultAgents.ts`. Each one has a step-by-step workflow, a quality bar and the mistakes to avoid. They are ordinary agent fields, so the user can edit them. Existing kodespaces keep the texts they have.
 
 The planner sees the list of agents with their descriptions and assigns one to each task. The user can change an assignment while reviewing the spec. Agent settings are part of what an approval binds: changing a task's agent, model or effort after approval requires approving again.
 
 Kode-S agents are different from the **subagents** a folder may define in `.claude/agents/`. Those are Claude's own helpers. They load from the folders (see below), and Claude may use them during a run.
+
+### Agent tools and MCP servers
+
+Every run already has what its role needs: reading the folders, and in write runs the folder's declared commands and the `check` tool. An agent can be given more, in its form (**Tools**). What an agent is given runs **without asking**: giving it is the approval.
+
+| Tool | What the agent gets | In which runs |
+| --- | --- | --- |
+| `commands` | `mcp__kodes__run_command`: run any kodespace folder's declared commands (build, tests) and get a short result: the named tests' statuses with their failure messages, and the error lines of the output. It may write build output and test reports, as when Kode-S runs it; it changes no source files | Read-only runs (planning, investigating, diagnosing); write runs have their folder's commands anyway |
+| `git` | `mcp__kodes__git`: read git history in any kodespace folder: `log`, `show`, `blame`, `diff`, `status`, `grep`, `ls-files`, `shortlog`. Options that write a file or run a program (`--output`, `--ext-diff`, `--no-index`, …) are refused; output is capped at 20,000 characters | Every run, and chats |
+| `web` | WebSearch and WebFetch, for documentation, error messages and known issues | Every run, and chats |
+
+**MCP servers** are defined once per kodespace (`mcp_servers` in `kodespace.yaml`, listed under **MCP servers** in the Agents view) and given to agents by name. **Add MCP Server** offers the servers in the folders' `.mcp.json` files, or takes one pasted as JSON, in the same form: `{"command": "npx", "args": ["-y", "…"], "env": {…}}` for a local server, `{"type": "http" | "sse", "url": "https://…", "headers": {…}}` for a remote one. Secrets are written as `${env:NAME}` and filled in from VS Code's environment when a run starts; a variable that is not set blocks the run with its name, instead of starting a server without it. The name `kodes` is Kode-S's own. A server an agent still uses can't be removed. The tools of an agent's servers (`mcp__<server>__<tool>`) run without asking in that agent's runs; any other MCP tool still asks.
+
+The system prompt of a run lists the tools it was given. An approval binds the MCP servers of the agents it binds, so changing a server's settings requires approving again.
+
+## Workflows
+
+A **workflow** is how a kind of work runs. Every kodespace has two built-in workflows, and can add its own in the **Workflows** view:
+
+| Workflow | For | Planner | Tests first |
+| --- | --- | --- | --- |
+| **Feature** (`feature`) | New or changed behaviour | `planner` | No |
+| **Bug fix** (`bug`) | Something is broken | `investigator` | Yes: the bug is reproduced before the fix |
+
+A workflow's settings:
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `kind` | `feature` or `bug`: how Claude is asked to plan, and the words used | (built-ins: their own) |
+| `title`, `description` | Shown in the views and when describing the work | The kind's |
+| `planner`, `coder`, `diagnoser` | The agents for planning, for tasks (the planner may still choose another agent per task), and for repair diagnosis | `planner` or `investigator`, `coder`, `diagnoser` |
+| `approval` | You approve the spec. Off: a valid spec is approved and implemented at once, unless it adds commands to a folder setup, which always waits for you | On |
+| `tests_first` | The required tests are written first and must fail before the change | Off for features, on for bugs |
+| `proof` | New work starts with proof (it can still be turned off per feature) | On |
+| `review` | Finished work waits for you to accept it. Off: it is accepted when it passes | On |
+| `repair_cycles` | Automatic repair cycles, 0 to 10 | The `kodeS.maxRepairCycles` setting |
+| `instructions` | Added to the planning prompt, for example "Check the changelog for regressions" | None |
+
+Workflows are saved in `kodespace.yaml` under `workflows`, with only the settings that differ from the kind's defaults. Built-in workflows can be changed and reset to their defaults, but not renamed or deleted. A workflow of the kodespace's own can be deleted when no unfinished feature follows it. A feature records its workflow; a feature from before workflows, or one whose workflow was deleted, follows **Feature**.
+
+The feature chat's header shows the workflow's stages, for example *Describe → Investigate → Approve spec → Reproduce → Fix → Prove → Accept*. A stage the workflow does automatically is marked *(auto)*.
+
+### Bug fix
+
+**New Bug Fix** (the bug icon in the Features view) opens the feature chat with the **Bug fix** workflow; the type can also be chosen in any new feature chat. Describe what you did, what happened and what you expected.
+
+1. **Investigate.** The `investigator` reads the code read-only and finds the root cause: it can run the folders' declared commands to see the failure, and read git history to see when it started. It may ask you questions.
+2. **Plan.** The spec names the `cause`, criteria for the correct behaviour, tasks with `"phase": "test"` that write the tests reproducing the bug, and the smallest fix. A bug spec without a cause is sent back.
+3. **Approve.** As for a feature.
+4. **Reproduce.** The test tasks run first and write only the tests. Before such a task may finish, Kode-S runs its tests and sends it back while any of them passes, is missing or is skipped (at most `kodeS.finishChecks` times). Then Kode-S runs the required tests itself: every one must exist and **fail**. That shows the tests reproduce the bug, so their passing later shows the fix works. The result is kept on the feature and shown on the Result tab (*Reproduction*). When a test passes already, the feature stops: fix the tests and **Continue** (Kode-S checks again), re-plan with what to change, or **Continue without reproducing**.
+5. **Fix.** The other tasks fix the cause, told the cause and how each test failed.
+6. **Prove** and **Accept**, as for a feature: the tests must pass now.
+
+Without proof, nothing is reproduced or proven: the test tasks run in order with the others. Any workflow can turn `tests_first` on, and then a feature's required tests are written first and must fail before the change, in the same way.
 
 ## Folder configuration loaded by agents
 
@@ -128,6 +187,15 @@ A feature can also be:
 - **stale**: it passed, but its source or spec changed afterwards.
 - **implemented**: every task is done, but the feature was implemented **without proof**, so nothing was verified (see below).
 
+### Review and rework
+
+A **passed** or **implemented** feature is not closed yet: it waits for the user's review and is listed under **Needs you**. The user either:
+
+- **accepts** it, which closes it (it moves to **Done**); or
+- **asks for rework**: a message describing what should change. Claude continues the session that built each of the feature's folders, one folder at a time, with the same self-checks as a task. Kode-S then proves the feature again, with automatic repair cycles of its own, and it waits for review again. A feature without proof comes back implemented.
+
+A change of scope (new criteria and proofs) goes through **Re-plan** instead. A re-plan continues the feature: the tasks already done keep their IDs and are not run again, and the new work becomes new tasks. A feature the user accepted stays accepted when it is only proven again after going stale, with no new work from Claude.
+
 ### Without proof
 
 A feature can be implemented without proof, for example while a folder has no build or test commands yet. The user chooses it with **Without proof** when describing the feature (it starts checked when a kodespace folder is not set up), or with **Continue without proof** on a feature that is waiting for approval or has stopped, including one whose planning stopped because folders are not set up.
@@ -166,7 +234,8 @@ The plan Claude produces and the user approves:
 | --- | --- |
 | `change`, `why` | The OpenSpec change name (kebab-case, verb first, for example `add-todo-persistence`) and why the change is needed (50 to 1000 characters) |
 | `criteria` | What must be true when done, each with an ID, written as an OpenSpec requirement: a `name`, a kebab-case `capability`, `text` stating one behaviour with SHALL or MUST (under 500 characters), and `scenarios` with GIVEN (optional), WHEN and THEN steps. At most 10. |
-| `tasks` | Ordered assignments, each for one folder and one agent |
+| `cause` (bugs) | What causes the bug, where in the code, and why. Required by the bug workflow |
+| `tasks` | Ordered assignments, each for one folder and one agent. With tests first, a task with `"phase": "test"` writes only the required tests of its folder, before the change |
 | `proofs` | For each criterion: the folder's test command, the proof **kind** (`integration` or `ui`), and the exact test IDs that must pass |
 | `setup` (optional) | Proof commands to **add** to folder setups, each with its report and the reason it is needed. Used when a folder has a test runner (or a task creates one) but no declared command with a report. |
 
@@ -177,6 +246,7 @@ Rules (for a feature with proof; [without proof](#without-proof), `proofs` is em
 - Proof commands must declare a report, and must be commands of the folder or ones the spec adds under `setup`.
 - An added command can never replace an existing one, writes its report inside the folder, and must be used by a proof.
 - The spec stays proportional to the request: normally one task per folder that changes, and no tasks that only run tests, because Kode-S runs them itself.
+- With tests first (the bug workflow, or a workflow with `tests_first`), a test task's folder has proofs, at least one task makes the change, and a required test a folder doesn't have yet is written by a test task in that folder.
 - The spec is a valid **OpenSpec** change ([Fission-AI/OpenSpec](https://github.com/Fission-AI/OpenSpec), `spec-driven` schema) in strict mode: the rules above for `change`, `why` and each criterion are checked before approval, like every other rule, and a spec that breaks them goes back to the planner.
 
 **OpenSpec files.** Kode-S writes every spec as an OpenSpec change next to `spec.json` in its storage (`openspec/changes/<change>/`): `proposal.md` (Why, What Changes, Impact), `design.md` (tasks with instructions and files, and the proof table), `tasks.md` (numbered checkboxes for the tasks and for each proof, checked as tasks finish and proofs pass) and one delta spec per capability, `specs/<capability>/spec.md`, with `## ADDED Requirements`, `### Requirement:` and `#### Scenario:` blocks. `spec.json` stays the source Kode-S checks and runs. **Export as OpenSpec** copies the change into `openspec/changes/<change>/` of a folder the user picks; it is the only time Kode-S writes into a source folder, and only on that request. New requirements are always written as `ADDED`; a change to requirements an exported project already has must be edited into `MODIFIED` by hand.
@@ -193,7 +263,7 @@ Both go into the planning prompt, so the planner reads only the files it needs t
 - Every task file exists unless marked `new`.
 - A proof in a folder that no task changes names a test that exists there today. If it can't be approved (an unknown command, a criterion without proof, a missing test ID, no JSON), the problems are sent back to the planner in the same session, up to two times, before the feature is blocked with the reasons. A spec with no tasks is not sent back: it is the planner's answer that nothing needs to change (the request is already met, or the user declined the work), so the feature stops at once with "Claude found nothing to build" and the planner's summary, and the user cancels it or re-plans.
 
-**Approval** first saves any commands the spec adds to the folder setups (they are listed on the approval card and in the spec sheet), then records a hash of the spec, the folder setups, the settings of the agents the spec uses, and whether the feature is implemented without proof. If any of them changes, implementation stops and the spec needs approval again. Folder `.claude/` files are source and are not part of the hash.
+**Approval** first saves any commands the spec adds to the folder setups (they are listed on the approval card and in the spec sheet), then records a hash of the spec, the folder setups, the settings of the agents the spec uses (and the MCP servers they use), whether the feature is implemented without proof, and whether its tests come first. If any of them changes, implementation stops and the spec needs approval again. Folder `.claude/` files are source and are not part of the hash.
 
 ## Task run
 

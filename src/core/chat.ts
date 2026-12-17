@@ -1,4 +1,6 @@
-import type { AgentAdapter, AgentEvent, AgentRun, AgentRunResult, AgentRunSpec, ChatAccess } from './agent';
+import type { AgentAdapter, AgentEvent, AgentRun, AgentRunResult, AgentRunSpec, ChatAccess, KodesTool } from './agent';
+import { gitTool, resolveMcpServers, runGrants, toolsNote } from './agentTools';
+import type { CommandRunner } from './commandRunner';
 import { describeDecision, describeRequest, describeUsage, runCost, sessionCostSoFar, summarizeInput, type ActivityEntry } from './coordinator';
 import { assistantAgent, type AgentDefaults } from './kodespace';
 import { chatAccessNote, chatFirstPrompt, chatRole, describeAccess, type FolderConfigInfo } from './prompts';
@@ -56,6 +58,8 @@ export interface ChatDeps {
   knownModels?: () => Promise<string[] | undefined>;
   /** The model a run asks for (a gateway's own name for a Claude model). */
   resolveModel?: (model: string) => string;
+  /** Runs the git tool for an agent given `git`. Without it, chats get no git tool. */
+  runner?: CommandRunner;
   log?: (line: string) => void;
 }
 
@@ -330,6 +334,13 @@ export class ChatService {
     const folder = o.ks.folders[o.focus];
     const priorSessionCost = sessionCostSoFar(chat.runs, o.resumeSessionId);
     const timeoutMinutes = agent.timeout_minutes ?? this.d.settings().taskTimeoutMinutes;
+    // The tools the agent was given. Commands are the chat's own choice (Allow commands).
+    const grants = runGrants(agent.tools, 'chat');
+    const mcp = resolveMcpServers(o.ks, agent.mcp ?? []);
+    if (mcp.problems.length) throw new Error(`${mcp.problems.join(' ')} Set it, or edit the agent "${o.agentName}".`);
+    const tools: KodesTool[] = [];
+    if (grants.git && this.d.runner) tools.push(gitTool(Object.fromEntries(Object.entries(o.ks.folders).map(([a, f]) => [a, f.path])), this.d.runner, new AbortController().signal, o.focus));
+    const note = toolsNote({ git: tools.length > 0, web: grants.web, mcp: agent.mcp });
     const spec: AgentRunSpec = {
       folder: folder.path,
       otherFolders: Object.entries(o.ks.folders)
@@ -343,7 +354,10 @@ export class ChatService {
       maxBudgetUsd: Math.min(agent.budget_usd ?? Number.POSITIVE_INFINITY, chat.budgetUsd - chat.costUsd) + priorSessionCost,
       timeoutMinutes,
       resumeSessionId: o.resumeSessionId,
-      role: chatRole(chat.access),
+      role: [chatRole(chat.access), note].filter(Boolean).join('\n\n'),
+      ...(tools.length ? { tools } : {}),
+      ...(grants.web ? { web: true } : {}),
+      ...(Object.keys(mcp.servers).length ? { mcpServers: mcp.servers } : {}),
     };
     const label = `chat · ${o.focus} · ${o.agentName} (${model}, ${effort})`;
     const record: TaskRun = { kind: 'chat', agent: o.agentName, folder: o.focus, model, effort, status: 'running', costUsd: 0, startedAt: nowIso(), sessionId: o.resumeSessionId };

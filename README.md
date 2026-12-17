@@ -11,7 +11,10 @@ describe a feature → Claude plans a spec (OpenSpec) → you approve it
   → Claude implements it in your folders, writing the tests the spec names
   → Kode-S runs your build and those tests and reads their reports
   → passed / failed (after automatic repair cycles, three by default) / blocked
+  → you review it: Accept, or ask for rework and Claude continues where it stopped
 ```
+
+Bugs follow their own flow: **New Bug Fix** has Claude find the cause, write tests that reproduce the bug and **fail** first, and only then fix it, so the passing tests show the fix works.
 
 For questions about your code and small changes, **Ask Kode-S** opens a chat instead, with no spec or proof.
 
@@ -19,6 +22,11 @@ For questions about your code and small changes, **Ask Kode-S** opens a chat ins
 
 - **A spec you approve before anything changes.** Claude reads your code read-only and writes a spec sheet: acceptance criteria as [OpenSpec](https://github.com/Fission-AI/OpenSpec) requirements with GIVEN/WHEN/THEN scenarios, tasks per folder and agent, and for every criterion the exact tests that must pass. Nothing is written until you click **Approve spec**. Specs can be exported as an OpenSpec change into any folder.
 - **Proof, not promises.** A feature passes only when your build passes and every test ID the spec names is present once in a fresh test report and passed. What Claude says about its own work never counts. Failures get automatic repair cycles (three by default, `kodeS.maxRepairCycles`), each continuing the session that wrote the code, then **Fix** with your note. When a folder has no tests yet, a feature can be implemented **without proof** and proven later.
+- **Done when you say so.** A feature that passed (or was implemented without proof) waits for your review under **Needs you**. **Accept** closes it. To change anything, write it in the chat and press **Request rework**: Claude continues the session that built each folder, Kode-S proves the feature again, and it comes back for your review. **Re-plan** is there for a change of scope, and keeps the tasks already done.
+- **Claude checks its own work first.** While it works, Claude runs the folder's declared commands through Kode-S's own `check` tool: no permission prompt, and only the failing tests and error lines come back. Before a task or fix may finish, Kode-S runs the folder's build and the spec's tests itself and sends any failures straight back (twice at most, `kodeS.finishChecks`), so most failures are fixed in the same session instead of in a repair cycle. The planner submits its spec through a tool that checks it at once, so a spec Kode-S can't approve is corrected in the same turn.
+- **Bug fixes that prove themselves.** **New Bug Fix** starts the *Bug fix* workflow: an `investigator` agent finds the root cause read-only (it can run your tests and read git history to see the failure and when it started) and plans the tests that reproduce the bug and the smallest fix. Those tests are written first, and Kode-S checks they **fail** before the fix starts. Then the fix makes them pass.
+- **Workflows you configure.** The **Workflows** view holds each kodespace's ways of working: the built-in *Feature* and *Bug fix*, and your own. A workflow names the agents that plan, code and diagnose, and turns stages on or off: spec approval, tests first, proof, your review, the number of automatic repairs, and instructions for the planner. A *Quick change* workflow, for example, can approve its spec and accept passing work on its own.
+- **Tools for your agents.** Give an agent read-only git history, your folders' build and test commands in planning and investigation, web search, or the MCP servers you add to the kodespace (from the folders' `.mcp.json`, or your own, with secrets as `${env:NAME}`). What an agent is given runs without asking.
 - **Several folders and agents.** A *kodespace* groups the folders a feature may touch (an API and a web app, say), each with its own commands. Agents have their own model, effort, instructions, budget and time limit. Each folder's `CLAUDE.md`, skills and `.claude` settings apply to runs in it.
 - **You decide.** Every command Kode-S did not pre-approve, every edit outside the task's folder and every question from Claude comes to you, with **Allow once**, **Allow for this task** or **Deny**.
 - **See what changed.** The Folders view lists each folder's files the way the Explorer does, including folders outside your workspace, with Git's change letters and colors, dimmed gitignored files, and **Open Changes** for a side-by-side diff.
@@ -44,8 +52,38 @@ For questions about your code and small changes, **Ask Kode-S** opens a chat ins
 4. Expand each folder in the **Folders** view and click **Set up commands…** to review its build and test commands. **Try commands** runs them once so you can see they work.
 5. Run **Kode-S: New Feature** and describe what you want. Answer Claude's questions, review the spec sheet, click **Approve spec**, then **Implement**.
 6. Follow the work in the chat. Answer permission requests there. When the proof passes, the changes are in your folders and in Source Control.
+7. Review the changes. Click **Accept** when they are what you want, or describe what should change and press **Request rework**.
 
 For questions and small changes, use **Ask Kode-S** instead (see below).
+
+## Fix a bug
+
+Run **Kode-S: New Bug Fix** (the bug icon in the Features view), or choose **Bug fix** as the type in a new feature chat, and describe what you did, what happened and what you expected.
+
+1. The `investigator` looks for the cause, read-only. It can run your folders' declared commands to see the failure and read git history, and may ask you questions.
+2. Its spec names the **cause**, the correct behaviour, the tests that reproduce the bug and the fix. You approve it.
+3. The tests are written first. Kode-S runs them, and every one must **fail**: that proves they reproduce the bug. If one passes already, the feature stops so the tests can be fixed (or you can **Continue without reproducing**).
+4. Claude fixes the cause, and Kode-S proves the tests pass now. You review and accept it as for a feature.
+
+The Result tab shows the reproduction next to the proof: how each test failed before the fix, and that it passes after.
+
+## Workflows and agent tools
+
+The **Workflows** view lists the kodespace's workflows. Click one to change it, or **+** to add your own (a kind of *feature* or *bug*, with its own title):
+
+| Setting | Meaning |
+| --- | --- |
+| Plans, Implements, Diagnoses failures | The agents that plan the work, write it (tasks may still name another agent), and diagnose failed proofs |
+| You approve the spec | Off: a valid spec is approved and implemented at once (a spec that adds commands to a folder setup still waits for you) |
+| Tests first (for bugs: Reproduce the bug first) | The required tests are written first and must fail before the change |
+| Proven by tests | Off: new work starts without proof |
+| You accept the finished work | Off: work is accepted as soon as it passes |
+| Automatic repair cycles | For this workflow (empty: `kodeS.maxRepairCycles`) |
+| Planning rules | Added to the planning prompt |
+
+Built-in workflows can be changed and reset, but not deleted. The chat for new work lets you choose the workflow, and its header shows the workflow's stages.
+
+In an agent's form, **Tools** gives the agent `commands` (run the folders' declared commands in planning, investigation and diagnosis), `git` (read-only git history), `web` (WebSearch and WebFetch) and MCP servers. **Add MCP Server** in the Agents view adds a server to the kodespace, from a folder's `.mcp.json` or pasted as JSON; write secrets as `${env:NAME}` and set them in VS Code's environment. The tools an agent is given run without asking in its runs.
 
 ## Ask Kode-S
 
@@ -93,7 +131,8 @@ When a folder has no build or test commands yet, or you just want the code writt
 | `kodeS.featureBudgetUsd` | `10` | Default budget per feature, in US dollars |
 | `kodeS.chatBudgetUsd` | `2` | Default budget per chat, in US dollars |
 | `kodeS.taskTimeoutMinutes` | `60` | Active work per task run or chat answer; time waiting on you is not counted |
-| `kodeS.maxRepairCycles` | `3` | Automatic repair cycles after a failed proof (0 to 10; 0 turns automatic repair off, **Fix** still works) |
+| `kodeS.maxRepairCycles` | `3` | Automatic repair cycles after a failed proof (0 to 10; 0 turns automatic repair off, **Fix** still works). A workflow can set its own |
+| `kodeS.finishChecks` | `2` | How many times Kode-S's build-and-test check may send a finishing task or fix back to work (0 to 5; 0 turns it off, the `check` tool stays) |
 | `kodeS.claudeExecutable` | empty | An installed `claude` to use instead of the downloaded runtime |
 | `kodeS.proxy` | empty | The proxy the Claude runtime uses, for example `http://proxy.example.com:8080` (see below) |
 | `kodeS.runtimeRegistry` | empty | An npm registry mirror to download the runtime from instead of registry.npmjs.org |
@@ -127,7 +166,7 @@ Kode-S makes two kinds of connections, and they are set up differently:
 
 ## Commands
 
-All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Update API Key, Change Credentials, Remove API Key, Check Setup, Install Claude Runtime from File, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, New Feature, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Cancel Feature, Re-plan, Export Spec as OpenSpec, Ask Kode-S, Open Chat, Ask Kode-S About Selection, Show Requests, Review Request and Show Log. The Folders view adds **Ask Kode-S About This** on folders and files, and the Chats view has Rename, Delete and Stop.
+All commands are under **Kode-S:** in the Command Palette: Connect to Claude, Update API Key, Change Credentials, Remove API Key, Check Setup, Install Claude Runtime from File, Create Kodespace, Open Kodespace, Import Kodespace from File, Close Kodespace, Delete Kodespace, Show Where Kodespaces Are Saved, Add Folder, Set Up Folder, Add Agent, Edit Agent, Add MCP Server, Add Workflow, Edit Workflow, New Feature, New Bug Fix, Open Feature, Show Activity, Approve Spec, Implement, Continue, Fix Failures, Continue Without Reproducing, Accept Feature, Request Rework, Cancel Feature, Re-plan, Export Spec as OpenSpec, Ask Kode-S, Open Chat, Ask Kode-S About Selection, Show Requests, Review Request and Show Log. The Folders view adds **Ask Kode-S About This** on folders and files, and the Chats view has Rename, Delete and Stop.
 
 ## Known limitations
 
