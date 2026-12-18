@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.14
 
 - **A chat's answer is saved when it ends.** A chat queues its transcript writes; the answer could end before the last of them reached the disk, so another window (or a chat reopened at once) could miss the end of the answer and its cost. An answer now ends only once its transcript is stored.
 
