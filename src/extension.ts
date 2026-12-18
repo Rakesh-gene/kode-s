@@ -797,10 +797,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<KodeSA
 
   // New Feature opens the feature chat; the description typed there creates the feature.
   // A preset ({ description, budgetUsd, withoutProof, workflow }) creates it directly (used by tests and scripts).
+  // The Features view's title actions pass the selected row, whose `description` is its status text
+  // ("cancelled · $0.42"): that opens the chat. It must never start a feature planned from that text.
+  const isWorkPreset = (p: unknown): p is { description: string; budgetUsd?: number; withoutProof?: boolean; workflow?: string } =>
+    !!p && typeof p === 'object' && !(p instanceof vscode.TreeItem) && !('featureId' in p) && !('contextValue' in p) && typeof (p as { description?: unknown }).description === 'string';
   const startWork = async (preset: unknown, workflow?: string) => {
     if (!(await ensureReady())) return undefined;
-    const p = preset as { description?: string; budgetUsd?: number; withoutProof?: boolean; workflow?: string } | undefined;
-    if (!p?.description) {
+    const p = isWorkPreset(preset) ? preset : undefined;
+    if (!p?.description.trim()) {
       FeaturePanel.showDraft(panelDeps, undefined, workflow);
       return undefined;
     }

@@ -432,8 +432,11 @@ describe('M6: implement and requests', () => {
     const p = h.co.implement(h.f.id);
     await waitFor(async () => (await status(h.co, h.f.id)).runs.some((r) => r.kind === 'task' && r.status === 'running'));
     await h.co.cancel(h.f.id);
-    await p;
+    // Cancel returns once the feature is released, so a new feature can start at once.
+    expect(h.co.activeFeatureId).toBeUndefined();
     expect((await status(h.co, h.f.id)).status).toBe('cancelled');
+    await expect(h.co.createFeature('Next feature')).resolves.toMatchObject({ status: 'planning' });
+    await p;
   });
 
   it('an unknown model blocks the run before it starts', async () => {

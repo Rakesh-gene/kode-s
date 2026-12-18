@@ -34,6 +34,7 @@ export interface Api {
     allRequests(): { request: { id: string }; state: string; decision?: Decision }[];
     decide(id: string, d: Decision): boolean;
     activeFeatureId: string | undefined;
+    listFeatures(): Promise<{ id: string; status: string }[]>;
   };
   chats: {
     list(): Promise<{ id: string; title: string; costUsd: number; sessionId?: string; access: { commands: boolean; edits: boolean } }[]>;

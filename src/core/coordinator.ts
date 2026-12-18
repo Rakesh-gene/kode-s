@@ -137,7 +137,12 @@ interface Busy {
   abort: AbortController;
   run?: AgentRun;
   cancelReason?: 'user' | 'stop-task' | 'timeout';
+  /** Settles when the feature is released (its stop is saved and nothing of it runs any more). */
+  done: Promise<void>;
 }
+
+/** How long Cancel waits for a feature to be released before it returns anyway. */
+const CANCEL_WAIT_MS = 20_000;
 
 class StopError extends Error {
   constructor(
@@ -873,10 +878,14 @@ export class Coordinator {
   }
 
   async cancel(id: string): Promise<void> {
-    if (this.busy?.featureId === id) {
-      this.busy.cancelReason = 'user';
-      this.busy.abort.abort();
-      await this.busy.run?.cancel('Cancelled by the user');
+    const busy = this.busy;
+    if (busy?.featureId === id) {
+      busy.cancelReason = 'user';
+      busy.abort.abort();
+      await busy.run?.cancel('Cancelled by the user');
+      // Return once the feature is cancelled and released, not while it still winds down: what the
+      // user does next (a new feature, Re-plan) would be refused as "another feature is running".
+      await withTimeout(busy.done, CANCEL_WAIT_MS).catch(() => undefined);
       return;
     }
     const f = await this.must(id);
@@ -1695,7 +1704,8 @@ export class Coordinator {
     if (this.busy) throw new Error(this.busy.featureId === id ? 'This feature is already running.' : 'Another feature is running. Kode-S runs one feature at a time.');
     const blocked = this.d.blockedBy?.();
     if (blocked) throw new Error(blocked);
-    const busy: Busy = { featureId: id, abort: new AbortController() };
+    let release = (): void => undefined;
+    const busy: Busy = { featureId: id, abort: new AbortController(), done: new Promise<void>((r) => (release = r)) };
     this.busy = busy;
     this.runningChanged.fire(id);
     try {
@@ -1718,6 +1728,7 @@ export class Coordinator {
       // The last state change was announced while the feature was still running.
       this.runningChanged.fire(id);
       void this.d.store.trimActivity(id).catch(() => undefined);
+      release();
     }
   }
 

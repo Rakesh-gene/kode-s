@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.12
+
+- **+ in the Features view starts a new feature, not the selected one.** VS Code passes the selected row to the view's **+** (New Feature) and bug (New Bug Fix) buttons, and Kode-S took it for a description to start from. With a feature selected, for example one you had just cancelled, it created a feature from the row's status text and started planning it at once, and Claude carried on with the selected feature's unfinished changes. The buttons now always open an empty chat.
+- **Cancel finishes before it returns.** Cancel now waits until the feature is cancelled and released, so a new feature or a re-plan can start right after it instead of being refused as "another feature is running". A new feature's chat also no longer sends with Enter while another feature runs, which lost the description.
+
 ## 0.2.11
 
 - **Bug fixes have their own flow.** **New Bug Fix** (the bug icon in the Features view, or **Bug fix** as the type in a new feature chat) starts the *Bug fix* workflow:

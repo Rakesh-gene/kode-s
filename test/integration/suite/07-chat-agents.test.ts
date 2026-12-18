@@ -573,3 +573,71 @@ describe('Workflows: a bug fix from the chat, the Workflows view and its form, a
     assert.strictEqual(api.kodespace.current!.mcp_servers, undefined);
   });
 });
+
+describe('After Cancel, + starts a new feature, not the cancelled one', () => {
+  let api: PanelApi;
+  let restore: (() => void)[] = [];
+  beforeEach(async () => {
+    api = (await getApi()) as PanelApi;
+    await waitFor(() => api.coordinator.activeFeatureId === undefined, 30000, 'idle');
+    const info = stub(api, 'info', () => undefined);
+    const warn = stub(api, 'warn', () => undefined);
+    restore = [info.restore, warn.restore];
+  });
+  afterEach(async function () {
+    restore.forEach((r) => r());
+    if (this.currentTest?.state === 'failed') console.log('--- Kode-S log tail:\n' + api.log.lines.slice(-40).join(''));
+  });
+
+  /** The Features view's row of a feature, as VS Code passes the selected row to the view's title actions. */
+  async function featureRow(id: string): Promise<unknown> {
+    const tree = api.trees.features as unknown as { getChildren(n?: unknown): Promise<{ featureId?: string; children?: unknown }[]> };
+    for (const group of await tree.getChildren()) {
+      if (group.featureId === id) return group;
+      for (const row of group.children ? await tree.getChildren(group) : []) if (row.featureId === id) return row;
+    }
+    return undefined;
+  }
+
+  it('Cancel releases the feature; + with its row selected opens an empty chat, and the description typed there is the new feature', async () => {
+    const hang: Script = (ctl) => new Promise((resolve) => ctl.signal.addEventListener('abort', () => resolve({ finalMessage: '' })));
+    const agent = new ScriptedAgent([plan(false), hang, plan(false)]);
+    api.setAdapter(agent);
+    await vscode.commands.executeCommand('kodeS.newFeature');
+    const chat1 = api.panels.draftFeature()!;
+    await chat1.receive({ type: 'ready' });
+    await chat1.receive({ type: 'send', text: 'Feature one', budgetUsd: 2 });
+    const id1 = chat1.id!;
+    await idle(api, id1, 'awaiting-approval');
+    await chat1.receive({ type: 'approve' });
+    await chat1.receive({ type: 'implement' });
+    await waitFor(() => agent.runs.length === 2, 10000, 'the task running');
+    await chat1.receive({ type: 'cancel' });
+    assert.strictEqual(api.coordinator.activeFeatureId, undefined, 'Cancel returns once the feature is released');
+    assert.strictEqual((await api.coordinator.getFeature(id1))!.status, 'cancelled');
+
+    // The view's + passes the selected row (the cancelled feature): it opens the chat, it starts nothing.
+    const row = await featureRow(id1);
+    assert.ok(row, 'the cancelled feature has a row');
+    const count = (await api.coordinator.listFeatures()).length;
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.newFeature', row), undefined);
+    assert.strictEqual(await vscode.commands.executeCommand('kodeS.newBugFix', row), undefined);
+    assert.strictEqual((await api.coordinator.listFeatures()).length, count, 'no feature was created from the row');
+    assert.strictEqual(agent.runs.length, 2, 'nothing was planned');
+    const chat2 = api.panels.draftFeature()!;
+    assert.ok(chat2 && chat2.html !== chat1.html, 'a new, empty chat');
+    assert.strictEqual(chat2.id, undefined);
+
+    await chat2.receive({ type: 'ready' });
+    await chat2.receive({ type: 'send', text: 'Feature two', budgetUsd: 2, workflow: 'feature' });
+    const id2 = chat2.id!;
+    assert.ok(id2 && id2 !== id1, 'the chat is the new feature');
+    await idle(api, id2, 'awaiting-approval');
+    assert.strictEqual((await api.coordinator.getFeature(id2) as unknown as { description: string }).description, 'Feature two');
+    assert.match(agent.runs[2].prompt, /## Feature\nFeature two/);
+    assert.strictEqual((await api.coordinator.getFeature(id1))!.status, 'cancelled', 'the cancelled feature stays cancelled');
+    await vscode.commands.executeCommand('kodeS.cancel', id2);
+    chat1.dispose();
+    chat2.dispose();
+  });
+});

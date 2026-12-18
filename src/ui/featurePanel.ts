@@ -486,6 +486,8 @@ ${TRANSCRIPT_JS}
   // ---- composer
   function submit() {
     if (!state || state.composer.mode === 'disabled') return;
+    // Enter would send while the button is disabled; Kode-S would refuse it and the text would be lost.
+    if (state.draft && state.busyElsewhere) return;
     const text = $('input').value;
     if (state.composer.mode !== 'fix' && !text.trim()) return;
     const extra = { text };
