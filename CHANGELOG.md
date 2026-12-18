@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A chat's answer is saved when it ends.** A chat queues its transcript writes; the answer could end before the last of them reached the disk, so another window (or a chat reopened at once) could miss the end of the answer and its cost. An answer now ends only once its transcript is stored.
+
 ## 0.2.13
 
 - **Activity is written in order and read in full.** Kode-S writes a feature's and a chat's activity without waiting, so entries could land out of order, a chat opened at once could miss the newest ones, and a trim of a full log could drop an entry written meanwhile. Writes to each log now run one after another, and reading waits for them.

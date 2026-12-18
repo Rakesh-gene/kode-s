@@ -317,6 +317,8 @@ export class ChatService {
       this.running.delete(id);
       this.runningChanged.fire(id);
       this.write(id, () => this.d.store.trimChatActivity(id));
+      // An answered message is stored: its transcript is on disk for any reader, another window included.
+      await this.writes.get(id);
     }
   }
 

@@ -314,6 +314,12 @@ describe('chats', () => {
   it('chats are saved with their transcript; another window lists them; delete removes them', async () => {
     const h = await harness([answer('saved')]);
     const chat = await h.chats.create({ focus: 'web' });
+    // Slow disk writes: the transcript must still be stored when send returns.
+    const append = h.store.appendChatActivity.bind(h.store);
+    h.store.appendChatActivity = async (id, entry) => {
+      await new Promise((r) => setTimeout(r, 20));
+      return append(id, entry);
+    };
     await h.chats.send(chat.id, 'Remember me');
     expect(h.adapter.runs[0].folder).toBe(h.web);
     const again = new ChatService({
