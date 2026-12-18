@@ -26,6 +26,28 @@ const MAX_ACTIVITY_LINES = 5000;
 export class Store {
   constructor(private dir: string) {}
 
+  /**
+   * Activity writes in flight, per file. Callers append without waiting (a run's activity must not
+   * slow it down), so writes to one file run one after another: lines keep their order, a trim never
+   * drops a line appended meanwhile, and a read waits for them, so it sees every entry written so far.
+   */
+  private writes = new Map<string, Promise<void>>();
+
+  private serial(file: string, op: () => Promise<void>): Promise<void> {
+    const next = (this.writes.get(file) ?? Promise.resolve()).then(op);
+    const settled = next.catch(() => undefined);
+    this.writes.set(file, settled);
+    void settled.then(() => {
+      if (this.writes.get(file) === settled) this.writes.delete(file);
+    });
+    return next;
+  }
+
+  private async readLog(file: string, limit: number): Promise<unknown[]> {
+    await this.writes.get(file);
+    return readLines(file, limit);
+  }
+
   get root(): string {
     return this.dir;
   }
@@ -148,16 +170,18 @@ export class Store {
   }
 
   async appendActivity(id: string, entry: unknown): Promise<void> {
-    await appendLine(path.join(this.featureDir(id), 'activity.jsonl'), entry);
+    const file = path.join(this.featureDir(id), 'activity.jsonl');
+    await this.serial(file, () => appendLine(file, entry));
   }
 
   /** Keeps the activity log bounded. Called at natural break points, not on every append. */
   async trimActivity(id: string): Promise<void> {
-    await trimLines(path.join(this.featureDir(id), 'activity.jsonl'));
+    const file = path.join(this.featureDir(id), 'activity.jsonl');
+    await this.serial(file, () => trimLines(file));
   }
 
   async readActivity(id: string, limit = 2000): Promise<unknown[]> {
-    return readLines(path.join(this.featureDir(id), 'activity.jsonl'), limit);
+    return this.readLog(path.join(this.featureDir(id), 'activity.jsonl'), limit);
   }
 
   // ---- chats: chats/<id>/{chat.json, activity.jsonl}
@@ -200,15 +224,17 @@ export class Store {
   }
 
   async appendChatActivity(id: string, entry: unknown): Promise<void> {
-    await appendLine(path.join(this.chatDir(id), 'activity.jsonl'), entry);
+    const file = path.join(this.chatDir(id), 'activity.jsonl');
+    await this.serial(file, () => appendLine(file, entry));
   }
 
   async trimChatActivity(id: string): Promise<void> {
-    await trimLines(path.join(this.chatDir(id), 'activity.jsonl'));
+    const file = path.join(this.chatDir(id), 'activity.jsonl');
+    await this.serial(file, () => trimLines(file));
   }
 
   async readChatActivity(id: string, limit = 2000): Promise<unknown[]> {
-    return readLines(path.join(this.chatDir(id), 'activity.jsonl'), limit);
+    return this.readLog(path.join(this.chatDir(id), 'activity.jsonl'), limit);
   }
 
   /** Copies a proof report into storage under its content hash. Returns the stored path. */

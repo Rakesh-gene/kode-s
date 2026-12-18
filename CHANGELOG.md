@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Activity is written in order and read in full.** Kode-S writes a feature's and a chat's activity without waiting, so entries could land out of order, a chat opened at once could miss the newest ones, and a trim of a full log could drop an entry written meanwhile. Writes to each log now run one after another, and reading waits for them.
+
 ## 0.2.12
 
 - **+ in the Features view starts a new feature, not the selected one.** VS Code passes the selected row to the view's **+** (New Feature) and bug (New Bug Fix) buttons, and Kode-S took it for a description to start from. With a feature selected, for example one you had just cancelled, it created a feature from the row's status text and started planning it at once, and Claude carried on with the selected feature's unfinished changes. The buttons now always open an empty chat.

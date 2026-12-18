@@ -84,6 +84,25 @@ describe('SetupDiscovery', () => {
 });
 
 describe('Kodespace and Store', () => {
+  it('activity written without waiting keeps its order, survives a trim, and a read sees all of it', async () => {
+    const store = new Store(await tempDir('kodes-activity-'));
+    // The coordinator appends without waiting, then reads (the chat panel, a test) at once.
+    for (let i = 0; i < 50; i++) void store.appendActivity('f1', { n: i });
+    expect(((await store.readActivity('f1')) as { n: number }[]).map((e) => e.n)).toEqual([...Array(50).keys()]);
+    void store.appendChatActivity('c1', { n: 1 });
+    expect(await store.readChatActivity('c1')).toEqual([{ n: 1 }]);
+
+    // A trim of a full log, with an append made while it runs: the append is kept.
+    const file = path.join(store.featureDir('f2'), 'activity.jsonl');
+    await write(file, Array.from({ length: 5001 }, (_, i) => JSON.stringify({ n: i })).join('\n') + '\n');
+    void store.trimActivity('f2');
+    void store.appendActivity('f2', { n: 'late' });
+    const lines = (await store.readActivity('f2', 10000)) as { n: number | string }[];
+    expect(lines).toHaveLength(5001);
+    expect(lines[0].n).toBe(1);
+    expect(lines.at(-1)!.n).toBe('late');
+  });
+
   it('keeps the kodespace and setups in storage; removing a folder deletes nothing', async () => {
     const storage = await tempDir('kodes-storage-');
     const ws = await tempDir('kodes-ws-');
